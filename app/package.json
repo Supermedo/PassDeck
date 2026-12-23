@@ -1,0 +1,9 @@
+{
+  "name": "passdeck",
+  "productName": "PassDeck",
+  "version": "0.4.0",
+  "description": "Unofficial Game Pass client for SteamOS Gaming Mode: cloud play, PC downloads, owned games and the store in one controller-first app.",
+  "main": "main.js",
+  "private": true,
+  "license": "MIT"
+}

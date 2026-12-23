@@ -1,0 +1,146 @@
+#!/usr/bin/env node
+'use strict';
+// Stand-in for the Nexus core: same framing and replies, no account and no network.
+// Message shapes were copied from nexus-launcher 0.6.4 (src/core.rs, src/core_play.rs, and for downloads
+// src/core_install_job.rs and src/core_install_waiting.rs). Keep the names of the fields exactly as they are there.
+const { FrameReader, encodeFrame } = require('../app/lib/engine');
+
+const GB = 1e9;
+const signedIn = process.env.FAKE_SIGNED_IN !== '0';
+const speed = Number(process.env.FAKE_SPEED || 1);
+const state = {
+  nativeBackendVersion: '0.2.24', backendBootstrap: null, connectivity: { state: 'online' },
+  auth: { stored: signedIn, username: signedIn ? 'player@example.com' : null, running: false, note: null },
+  credentialStore: { browser: { ready: true, selected: 'flatpak:user:org.chromium.Chromium:x86_64:stable' } },
+  settings: { firstRunCompleted: false, market: 'neutral', downloadLimitMiB: 0 },
+  games: [], downloads: [], gameOperation: null, cloudSaveWarningAcknowledged: false, runtimeImport: null,
+  gameLibraries: { locations: [
+    { id: 'default', name: 'Built-in library', path: '/home/deck/.local/share/nexus/profile/Games', available: true, availableBytes: 9 * GB, default: true },
+    { id: 'sd-1', name: 'SD card', path: '/run/media/deck/SD/Games', available: true, availableBytes: 400 * GB, default: false }] },
+};
+let busy = Number(process.env.FAKE_BUSY || 0);
+for (const id of (process.env.FAKE_INSTALLED || '').split(',').filter(Boolean)) state.games.push({ id: `game-${id}`, title: 'Fake game', storeId: id, offerProductId: id, installState: 'ready' });
+// What is left of a download after PassDeck was closed: no total, no speed, and it can only be resumed.
+for (const id of (process.env.FAKE_UNFINISHED || '').split(',').filter(Boolean)) state.downloads.push({ id: `dl-${id}`, title: 'Fake game', productId: id, baseProductId: id, kind: 'install', gameId: null, status: 'paused', downloadedBytes: 12 * GB, destination: '/games/fake', recovered: true, canResumeRecovered: true, error: null });
+let runtime = process.env.FAKE_RUNTIME === '0' ? null : '10-1', seq = 0, timer = null, game = null;
+const send = (frame) => process.stdout.write(encodeFrame({ v: 1, ...frame }));
+const snapshot = () => send({ kind: 'event', seq: ++seq, target: 'main', name: 'snapshot', data: state });
+class Refused extends Error { constructor(code, message, extra) { super(message); Object.assign(this, { code, extra }); } }
+
+function tick() {
+  const d = state.downloads.find((x) => x.status === 'running') || state.downloads.find((x) => x.status === 'queued');
+  if (!d) return;
+  const step = d.status === 'queued' ? 'metadata' : d.phase === 'metadata' ? 'downloading' : d.phase;
+  if (step === 'metadata') Object.assign(d, { status: 'running', waiting: false, phase: step, downloadedBytes: d.downloadedBytes || 0, totalBytes: null, progress: null, bytesPerSecond: null, etaBytesPerSecond: null, canPause: false, canCancel: false, controlPending: false });
+  if (step === 'downloading') {
+    const totalBytes = 40 * GB, downloadedBytes = Math.min(totalBytes, d.downloadedBytes + totalBytes * 0.02 * speed);
+    Object.assign(d, { phase: step, totalBytes, downloadedBytes, progress: Math.min(99.9, downloadedBytes / totalBytes * 100), bytesPerSecond: 42e6, etaBytesPerSecond: 40e6, canPause: true, canCancel: true });
+    if (downloadedBytes === totalBytes) Object.assign(d, { phase: 'finalizing', bytesPerSecond: null, etaBytesPerSecond: null, canPause: false, canCancel: false });
+  } else if (step === 'finalizing') {
+    Object.assign(d, { status: 'completed', phase: 'complete' });
+    state.games.push({ id: `game-${d.productId}`, title: d.title, storeId: d.productId, offerProductId: d.productId, installState: 'ready' });
+    send({ kind: 'event', seq: ++seq, target: 'main', name: 'download-completed', data: { title: d.title } });
+  }
+  snapshot();
+}
+
+const download = (id) => state.downloads.find((d) => d.id === id) || (() => { throw new Refused('NOT_FOUND', 'Download not found'); })();
+const methods = {
+  'get-snapshot': () => state,
+  'finish-local-setup': () => { state.settings.firstRunCompleted = true; },
+  'account-refresh': () => ({}),
+  // Two pages of real store products: a PC game, a console game that streams, one that is also in Game Pass, a bundle.
+  'account-library': ([kind, cursor, refresh, sort]) => {
+    if (!state.auth.stored) throw new Refused('NOT_SIGNED_IN', 'Sign in first.');
+    if (kind !== 'owned' || typeof refresh !== 'boolean' || sort !== null) throw new Refused('BAD_ARGUMENTS', 'Invalid account Library request.');
+    if (busy-- > 0) throw new Refused('LIBRARY_PROFILE_BUSY', 'Another Microsoft Store account operation is running.');
+    const row = (productId, title, installability, extra) => ({ productId, title, installability, access: 'owned', ...extra });
+    return cursor ? { kind, products: [row('9NXFX68ZNKK0', 'Grand Theft Auto V Enhanced (PC)', 'supported'), row('9N2S04LGXXH4', 'Resident Evil Village', 'unknown', { ownedBundleRefs: ['9NXFX68ZNKK0'] })], cursor: null }
+      : { kind, products: [row('9P3J32CTXLRZ', 'ELDEN RING', 'unsupported'), row('9NG07QJNK38J', 'Among Us', 'supported'), row('9ZZZZZZZZZZZ', 'Delisted Game', 'supported')], cursor: '1:owned:60' };
+  },
+  'runtime-families': () => [{ id: 'nexus', installed: runtime, version: runtime }, { id: 'nexus-cachyos', installed: null }],
+  'runtime-family-check': () => ({ installSupported: true, available: { candidateSha256: 'a'.repeat(64) } }),
+  'runtime-family-install': () => { runtime = '10-1'; return {}; },
+  'set-store-market': ([before, next]) => {
+    if (before !== state.settings.market) throw new Refused('MARKET_CHANGED', 'The market changed.');
+    state.settings.market = next;
+  },
+  'set-signin-browser': () => ({}),
+  'update-settings': ([patch]) => { Object.assign(state.settings, patch); return state.settings; },
+  login: () => { state.auth = { stored: true, username: 'player@example.com', running: false, note: null }; },
+  logout: () => { state.auth = { stored: false, username: null, running: false, note: null }; },
+  'install-plan': ([id]) => ({ rootProductId: id, market: state.settings.market, availableBytes: 9 * GB, gameLibraries: state.gameLibraries, unavailableReason: null,
+    choices: [{ productId: id, contentId: '11111111-2222-3333-4444-555555555555', title: 'Fake game', downloadBytes: 40 * GB, installBytes: 48 * GB }] }),
+  'start-install': ([o]) => {
+    if (!state.auth.stored) throw new Refused('INSTALL_ACCOUNT_REQUIRED', 'Sign in first.');
+    state.downloads.push({ id: `dl-${o.productId}`, title: 'Fake game', productId: o.productId, kind: 'install', gameId: null, status: 'queued', waiting: true, recovered: false, canResumeRecovered: false, canCancel: true, canPause: false, phase: 'Waiting in install queue', destination: null, libraryId: o.libraryId });
+  },
+  'pause-download': ([id]) => {
+    if (!download(id).canPause) throw new Refused('INSTALL_CONTROL_UNAVAILABLE', 'The installation cannot change state now.');
+    Object.assign(download(id), { status: 'paused', bytesPerSecond: null, etaBytesPerSecond: null });
+  },
+  'resume-download': ([id]) => {
+    const d = download(id);
+    Object.assign(d, d.canResumeRecovered ? { status: 'queued', waiting: true, recovered: false, canResumeRecovered: false, canCancel: true } : { status: 'running' });
+  },
+  'cancel-download': ([id]) => {
+    if (!download(id).canCancel) throw new Refused('INSTALL_CONTROL_UNAVAILABLE', 'Only a waiting installation or an active transfer can be cancelled, keeping its files.');
+    Object.assign(download(id), { status: 'cancelled', bytesPerSecond: null, canPause: false, canCancel: false });
+  },
+  'remove-download': ([id]) => { state.downloads = state.downloads.filter((d) => d !== download(id)); },
+  'set-default-game-library': ([id]) => { for (const l of state.gameLibraries.locations) l.default = l.id === id; },
+  'game-removal-preview': () => ({ kind: 'managed', path: '/games/fake', deleteReview: '1:2:3' }),
+  'delete-game-files': ([id]) => { state.games = state.games.filter((g) => g.id !== id); },
+  'acknowledge-cloud-warning': ([id, text]) => {
+    if (id !== state.gameOperation.id || text !== state.gameOperation.cloudSaveWarning) throw new Refused('BAD_ARGUMENTS', 'Invalid warning acknowledgement.');
+    state.cloudSaveWarningAcknowledged = true;
+  },
+  'cancel-game': ([token]) => {
+    const op = state.gameOperation;
+    if (!op || op.status !== 'running') throw new Refused('GAME_STOP_FAILED', 'No game is running');
+    if (token !== undefined && token !== op.requestId) throw new Refused('GAME_STOP_FAILED', 'The captured game operation changed. This Stop was not applied.');
+    end('complete');
+  },
+};
+
+function end(status) {
+  clearTimeout(game);
+  Object.assign(state.gameOperation, { status, phase: 'Cloud saves need attention.', cloudSaveWarning: process.env.FAKE_SAVED ? null : 'The last save was not uploaded.' });
+  state.cloudSaveWarningAcknowledged = false;
+  snapshot();
+}
+
+function launch(id, [gameId, steam, consent]) {
+  const fail = (code, message) => send({ kind: 'response', id, ok: false, error: { code, message, retryable: false } });
+  if (state.gameOperation && state.gameOperation.cloudSaveWarning && !state.cloudSaveWarningAcknowledged) return fail('BAD_ARGUMENTS', 'Review the cloud-save warning before starting another game.');
+  if (steam && (Object.keys(steam).sort().join() !== 'environment,overlayFiltered' || !steam.environment.SteamGameId)) return fail('BAD_ARGUMENTS', 'Invalid Steam controller launch context');
+  state.gameOperation = { requestId: id, gameId, kind: 'launch', status: 'preparing' };
+  snapshot();
+  return setTimeout(() => {
+    if (process.env.FAKE_BATTLEYE && consent !== 'install-battleye-lutris') { state.gameOperation = null; fail('BATTLEYE_INSTALL_CONFIRMATION', 'Confirm the download.'); return snapshot(); }
+    state.gameOperation = { id: `op-${id}`, requestId: id, gameId, kind: 'launch', status: 'running', phase: 'Game session is active.', cloudSaveWarning: null };
+    send({ kind: 'response', id, ok: true, result: { started: true } });
+    game = setTimeout(() => end('complete'), Number(process.env.FAKE_PLAY_MS || 2500));
+    return snapshot();
+  }, 400);
+}
+
+const reader = new FrameReader(({ id, method, args }) => {
+  if (method === 'launch-game') return launch(id, args);
+  if (method === 'shutdown') {
+    const active = state.downloads.find((d) => d.status === 'running');
+    if (active && args[0] !== active.id) return send({ kind: 'response', id, ok: false, error: { code: 'ACTIVE_DOWNLOAD_CONFIRMATION', message: 'A download is active.', downloadId: active.id } });
+    send({ kind: 'response', id, ok: true, result: {} });
+    clearInterval(timer); clearTimeout(game);
+    return process.stdin.pause();
+  }
+  try {
+    if (!methods[method]) throw new Refused('NOT_IMPLEMENTED', `Not implemented: ${method}`);
+    const result = methods[method](args);
+    send({ kind: 'response', id, ok: true, result: result === undefined ? {} : result });
+  } catch (error) { send({ kind: 'response', id, ok: false, error: { code: error.code || 'FAKE', message: error.message } }); }
+  return snapshot();
+});
+process.stdin.on('data', (chunk) => reader.push(chunk));
+send({ kind: 'ready', protocol: 'nexus-native-1', implementedMethods: [...Object.keys(methods), 'launch-game', 'shutdown'], events: ['snapshot', 'download-completed'] });
+timer = setInterval(tick, 250);
