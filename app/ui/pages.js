@@ -368,7 +368,7 @@ const pages = {
       ['Download engine', up, e.error || (e.status === 'ready' ? 'Getting its sign-in component' : 'Starting'), broken && ['engine-restart', 'Try again'], 'Ready'],
       ['Browser for signing in', e.browserReady, e.browserBusy || 'Microsoft sign-in opens in a browser. None is ready yet, so this installs Chromium for your user only.',
         !e.browserBusy && ['browser-install', 'Install Chromium'], (e.browser && e.browser.name) || 'Ready'],
-      ['Microsoft account', e.signedIn, e.signingIn ? e.note || 'Finish signing in, in the browser window. Steam button + X opens the keyboard.' : 'Use the account that has Game Pass. This sign-in is separate from cloud play.',
+      ['Microsoft account', e.signedIn, e.signingIn ? e.note || 'Finish signing in, in the browser window. To type there, hold {view} + {menu} together.' : 'Use the account that has Game Pass. This sign-in is separate from cloud play.',
         e.signingIn ? ['sign-in-cancel', 'Cancel'] : ['sign-in', 'Sign in'], e.account || 'Signed in'],
       ['Game runtime', !!e.runtime, e.runtimeBusy || 'Lets Windows games run on SteamOS. About 375 MB, downloaded once.', !e.runtimeBusy && ['runtime-install', 'Install runtime'], 'Installed'],
     ];
@@ -377,7 +377,7 @@ const pages = {
       ${steps.map(([name, ok, text, act, done], i) => {
         const go = i === now && act;
         return `<button class="f item ${ok ? 'done' : ''}" ${i === now ? 'data-first' : ''} data-key="step-${i}" ${go ? `data-act="job" data-arg="${act[0]}"` : ''}>
-          <span class="num">${ok ? icon('check') : i + 1}</span><span class="grow">${name}<small>${esc(ok ? done : text)}</small></span>${go ? `<span class="btn go">${act[1]}</span>` : ''}</button>`;
+          <span class="num">${ok ? icon('check') : i + 1}</span><span class="grow">${name}<small>${withKeys(ok ? done : text)}</small></span>${go ? `<span class="btn go">${act[1]}</span>` : ''}</button>`;
       }).join('')}
       ${now < 0 ? '<div class="acts"><button class="f btn go" data-first data-key="ready" data-act="find-pc">Browse downloadable games</button></div>' : ''}</div>`;
   },

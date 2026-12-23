@@ -67,7 +67,12 @@ const methods = {
   },
   'set-signin-browser': () => ({}),
   'update-settings': ([patch]) => { Object.assign(state.settings, patch); return state.settings; },
-  login: () => { state.auth = { stored: true, username: 'player@example.com', running: false, note: null }; },
+  login: () => {
+    const done = () => { state.auth = { stored: true, username: 'player@example.com', running: false, note: null }; };
+    if (!process.env.FAKE_LOGIN_MS) return done();
+    state.auth = { stored: false, username: null, running: true, note: null };
+    setTimeout(() => { done(); snapshot(); }, Number(process.env.FAKE_LOGIN_MS));
+  },
   logout: () => { state.auth = { stored: false, username: null, running: false, note: null }; },
   'install-plan': ([id]) => ({ rootProductId: id, market: state.settings.market, availableBytes: 9 * GB, gameLibraries: state.gameLibraries, unavailableReason: null,
     choices: [{ productId: id, contentId: '11111111-2222-3333-4444-555555555555', title: 'Fake game', downloadBytes: 40 * GB, installBytes: 48 * GB }] }),

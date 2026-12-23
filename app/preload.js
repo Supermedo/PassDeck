@@ -9,5 +9,6 @@ contextBridge.exposeInMainWorld('passdeck', {
   call: (name, payload) => (CALLS.has(name) ? ipcRenderer.invoke(`app:${name}`, payload) : Promise.reject(new Error('Unknown call'))),
   onState: (fn) => { ipcRenderer.on('state', (_e, state) => fn(state)); },
   onShopped: (fn) => { ipcRenderer.on('shopped', () => fn()); },
+  onPad: (fn) => { ipcRenderer.on('pad', (_e, pad) => fn(pad)); },
   onNotice: (fn) => { ipcRenderer.on('notice', (_e, notice) => fn(notice)); },
 });

@@ -74,9 +74,11 @@ const Nav = (() => {
   };
 
   const MAP = { 0: 'a', 1: 'b', 2: 'x', 3: 'y', 4: 'lb', 5: 'rb', 9: 'menu', 12: 'up', 13: 'down', 14: 'left', 15: 'right' };
+  let own = null; // from the main process, when Chromium misses the controller in use
+  window.passdeck.onPad?.((pad) => { own = pad && { axes: pad.axes, buttons: pad.buttons.map((value) => ({ pressed: value > 0.5 })) }; });
   function read() {
     const on = new Set();
-    for (const p of navigator.getGamepads()) {
+    for (const p of [own, ...navigator.getGamepads()]) {
       if (!p) continue;
       for (const [i, name] of Object.entries(MAP)) if (p.buttons[i] && p.buttons[i].pressed) on.add(name);
       const [x = 0, y = 0] = p.axes;

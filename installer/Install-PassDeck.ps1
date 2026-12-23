@@ -112,11 +112,12 @@ while (-not $paired) {
   $public = (Get-Content "$Key.pub" -Raw).Trim()
   Remove-Item $Hosts -ErrorAction SilentlyContinue # a reinstalled device has a new identity
   if ($byPassword) {
-    Write-Host "  Type the password of $Login on the device. Nothing shows while you type, and it is not stored."
+    Write-Host "  Next comes the password of $Login on $Deck. Nothing shows while you type, and it is not stored."
+    $null = Ask '  Press Enter when you are ready to type it. The device then waits about two minutes'
     $add = "umask 077; mkdir -p ~/.ssh && printf '\n%s\n' '$public' >> ~/.ssh/authorized_keys && { restorecon -RF ~/.ssh 2>/dev/null || true; }"
     & ssh.exe -F $Config -o BatchMode=no -o 'PreferredAuthentications=password,keyboard-interactive' -p $SshPort "$Login@$Deck" $add | Out-Host
     $paired = ($LASTEXITCODE -eq 0) -and ((Invoke-Deck 'true') -eq 0)
-    if (-not $paired) { Write-Host '  That did not work. Check the user name and password.' -ForegroundColor Yellow }
+    if (-not $paired) { Write-Host '  That did not work. Check the user name and password, or type it sooner.' -ForegroundColor Yellow }
   } else {
     Write-Host '  On the device: Settings > Developer > Pair new host.'
     Write-Host '  Approving also turns on the device''s SSH server, which stays on. The README has the details.'

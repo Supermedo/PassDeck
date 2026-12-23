@@ -6,7 +6,7 @@ install PC games, in one controller-first app. You never need Desktop Mode, not 
 PassDeck is unofficial. It is not made or approved by Microsoft, Xbox or Valve. You need your
 own Game Pass subscription.
 
-**Status: 0.4. Used on one real Steam Deck, running Anatase; not yet tried on SteamOS.** See [What was tested](#what-was-tested).
+**Status: 0.4. Used on one real Steam Deck, running Anatase, and one ROG Ally, running Bazzite; not yet tried on SteamOS.** See [What was tested](#what-was-tested).
 
 ![PassDeck's Home tab, with popular Game Pass games](docs/screenshots/home.jpg)
 
@@ -109,8 +109,8 @@ Steam if you started the game there. An installed game is ended at once, so save
 the screen during a stream shows a button for the same menu.
 
 **The Steam keyboard** opens by itself for every text field in PassDeck, on the store and sign-in pages, and
-when a cloud game asks for text. In an installed game, and in the browser that opens for the downloads
-sign-in, Steam button + X opens it.
+when a cloud game asks for text. In the browser that opens for the downloads sign-in, hold View + Menu to
+open it again. In an installed game, that opens PassDeck's menu, which offers it too.
 
 | Where | Button | Does |
 | --- | --- | --- |
@@ -150,8 +150,12 @@ What it does for you:
 
 ## What was tested
 
-On a real Steam Deck running Anatase: installing PassDeck 0.1 to 0.4, and with 0.1 streaming and playing
+On a real Steam Deck running Anatase: installing PassDeck 0.1 to 0.4.2, and with 0.1 streaming and playing
 installed games. What is new in 0.3 and 0.4 has not been confirmed there yet.
+
+On a real ROG Ally running Bazzite: installing PassDeck 0.4 to 0.4.2, moving around in PassDeck with the Ally's
+own controller (needs 0.4.1), and the Steam keyboard opening by itself on Microsoft's sign-in page (needs
+0.4.2). In cloud games there is no vibration when Steam shows several controllers, as it does on the Ally.
 
 On a PC, with Fedora Linux in WSL:
 
@@ -161,7 +165,10 @@ On a PC, with Fedora Linux in WSL:
   games, against a stand-in engine (`dev/fake-engine.js`).
 - Leaving installed games with a virtual Xbox controller, from the library and from a Steam entry. The menu
   over a stream on Xbox's real page, with a stand-in video and simulated buttons.
-- What PassDeck asks of Steam for the keyboard, against a stand-in Steam.
+- Two virtual controllers at once, as Steam shows them on the ROG Ally: in PassDeck, on Xbox's page while
+  signed out, and leaving an installed game.
+- What PassDeck asks of Steam for the keyboard, also on Microsoft's real sign-in page and with another window
+  in place of the browser for the downloads sign-in, against a stand-in Steam.
 - Adding games to Steam, against a stand-in Steam, and starting them from there: streamed and installed,
   while PassDeck is closed, idle or already streaming.
 - The installer: pairing with Valve's own service code, install, update, fallback and uninstall, with SSH

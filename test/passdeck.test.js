@@ -6,13 +6,14 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const Module = require('node:module');
+const { execFileSync } = require('node:child_process');
 
 const { Engine, FrameReader, encodeFrame, steamContext, coreEnv, profilePath } = require('../app/lib/engine');
 const { Catalog, merge, single, markAntiCheat, antiCheatIndex, titleKey, project, rows, mediaOf } = require('../app/lib/catalog');
 const { Store, idsOf, LOCALES } = require('../app/lib/store');
 const { Owned, read: readOwned, combine } = require('../app/lib/owned');
 const { SteamLibrary, playArgument, clean } = require('../app/lib/steam');
-const { PadWatch, buttonNumbers } = require('../app/lib/pads');
+const { PadWatch, PadReader, buttonNumbers } = require('../app/lib/pads');
 const { readQualities, readPieces, choose } = require('../app/ui/trailer');
 const { decide, pickLibrary, progressOf, controlsOf } = require('../app/lib/route');
 const { parseBrowsers, parseMounts, steamKeyboard } = require('../app/lib/system');
@@ -373,6 +374,53 @@ test('way out of a game: only View + Menu held together, once per hold', async (
   press(7, 0); press(7, 1);
   await wait(300); press(6, 0); await wait(1000);
   assert.equal(held, 1, 'let go too early');
+});
+
+test('pads: of several virtual controllers, the one in use is read', { skip: process.platform !== 'linux' }, async (t) => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'passdeck-')));
+  const [sys, input, virtual] = ['sys', 'input', 'virtual/'].map((name) => path.join(root, name));
+  for (const folder of [sys, input, virtual]) fs.mkdirSync(folder);
+  const files = {};
+  const plug = (name) => {
+    const device = path.join(virtual, name, 'device');
+    fs.mkdirSync(path.join(device, 'capabilities'), { recursive: true });
+    fs.mkdirSync(path.join(device, 'id'));
+    for (const [file, text] of [['capabilities/key', '7cdb000000000000 0 0 0 0'], ['capabilities/abs', '3003f'], ['id/vendor', '28de'], ['id/product', '11ff']]) fs.writeFileSync(path.join(device, file), text);
+    execFileSync('mkfifo', [path.join(input, name)]);
+    files[name] = fs.openSync(path.join(input, name), 'r+');
+    fs.symlinkSync(path.join(virtual, name), path.join(sys, name));
+  };
+  const unplug = (name) => { fs.closeSync(files[name]); for (const folder of [sys, input]) fs.rmSync(path.join(folder, name)); };
+  const press = (name, number, value, type = 1) => { const b = Buffer.alloc(8); b.writeInt16LE(value, 4); b[6] = type; b[7] = number; fs.writeSync(files[name], b); };
+  const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const seen = [];
+  const on = () => { const now = seen.at(-1); return now && now.buttons.flatMap((v, i) => (v > 0.5 ? [i] : [])); };
+  const reader = new PadReader({ onState: (state) => seen.push(state), input, sys, virtual });
+  t.after(() => reader.stop());
+
+  plug('js0');
+  reader.start();
+  press('js0', 0, 1);
+  await wait(300);
+  assert.deepEqual(seen, [], 'Chromium hears a single one by itself');
+  plug('js1');
+  await wait(1300);
+  press('js0', 0, 0); press('js0', 5, -32767, 0x82); press('js0', 7, 1);
+  await wait(200);
+  assert.deepEqual(on(), [9], 'Menu on the first one');
+  assert.deepEqual([seen.at(-1).buttons.length, seen.at(-1).ids], [17, ['28de:11ff']]);
+  press('js0', 7, 0); press('js1', 7, -32767, 2); press('js1', 5, 32767, 2); press('js1', 0, -32767, 2);
+  await wait(200);
+  assert.deepEqual([on(), seen.at(-1).axes], [[7, 12], [-1, 0, 0, 0]], 'the second one: RT, D-pad up and the left stick');
+  unplug('js1');
+  await wait(100);
+  assert.deepEqual([on(), seen.at(-1).axes], [[], [0, 0, 0, 0]], 'nothing stays pressed');
+  press('js0', 1, 1);
+  await wait(200);
+  assert.deepEqual(on(), [1], 'the one that is left still counts');
+  unplug('js0');
+  await wait(1300);
+  assert.equal(seen.at(-1), null);
 });
 
 test('settings: unknown keys are ignored and a broken file is not fatal', () => {

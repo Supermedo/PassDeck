@@ -9,7 +9,7 @@ const { Owned } = require('./lib/owned');
 const { SteamLibrary, playArgument } = require('./lib/steam');
 const { Settings } = require('./lib/settings');
 const { Cloud } = require('./lib/cloud');
-const { PadWatch } = require('./lib/pads');
+const { PadWatch, PadReader } = require('./lib/pads');
 const { pickLibrary, GENRES } = require('./lib/route');
 const system = require('./lib/system');
 
@@ -115,6 +115,7 @@ async function startEngine() {
     if (snap.nativeBackendVersion && wasBackend !== snap.nativeBackendVersion) { wasBackend = snap.nativeBackendVersion; afterBackend(mine).catch(() => {}); }
     rememberInstalled(snap.games);
     followSession(snap.gameOperation);
+    followSignIn(!!(snap.auth && snap.auth.running));
     push();
   });
   engine.on('download-completed', (d) => notice(`${(d && d.title) || 'Your game'} is ready to play.`, 'good'));
@@ -124,6 +125,19 @@ async function startEngine() {
     if (streaming) await holdLimit(); // the stream was faster than the engine
   } catch (error) { console.error('[engine]', error.message); }
   push();
+}
+
+/** The downloads sign-in runs in a browser, which never asks for Steam's keyboard. So PassDeck does: once the
+ *  browser has been in front for a moment, and when View + Menu are held. It stays open for the password. */
+let signIn = null;
+const typeInBrowser = () => system.steamKeyboard({ width: 1, height: 1, mode: 1 });
+const signInPads = new PadWatch({ onHold: typeInBrowser });
+function followSignIn(running) {
+  if (running === !!signIn) return;
+  if (!running) { clearInterval(signIn); signIn = null; signInPads.stop(); return; }
+  let away = 0;
+  signIn = setInterval(() => { away = window.isFocused() ? 0 : away + 1; if (away === 3) typeInBrowser(); }, 1000);
+  signInPads.start();
 }
 
 /** Lets a Steam entry know at once whether to wait for the engine or to start the stream. */
@@ -220,8 +234,14 @@ function followSession(op) {
   else { leaving = !!(started && direct); direct = null; }
 }
 const pads = new PadWatch({ onHold: () => callUp() });
+let pad = null; // the controller in use, while PassDeck has to read it itself
+const reader = new PadReader({ onState: (state) => { pad = state; passPad(); } });
+function passPad() {
+  if (window && !window.isDestroyed()) (cloud && cloud.active ? cloud.view : window).webContents.send('pad', pad);
+}
 function stepAside() {
   if (window.isVisible()) window.hide();
+  reader.stop();
   pads.start();
 }
 /** The player held View + Menu in an installed game, or opened PassDeck again. */
@@ -234,6 +254,7 @@ function callUp() {
 function gameOver() { playing = null; over = false; pads.stop(); }
 function showHub() {
   if (!window || window.isDestroyed()) return;
+  reader.start();
   if (!window.isVisible()) window.show();
   window.setFullScreen(!process.env.PASSDECK_WINDOWED);
   window.focus();
@@ -416,6 +437,7 @@ function createWindow() {
     onClose: (reason, kind, stay) => {
       streaming = false;
       releaseLimit().catch(() => {});
+      passPad();
       if (reason) notice(reason, 'bad');
       if (direct && !reason && !stay && kind === 'game') return app.quit();
       direct = null;
@@ -449,6 +471,7 @@ app.on('second-instance', (_event, _argv, _dir, data) => {
 app.whenReady().then(async () => {
   if (!isOnly && !(wanted && await takeOver())) return app.quit();
   createWindow();
+  reader.start();
   steam.refresh().then(() => { push(); return steam.repair(); }).catch((error) => console.error('[pictures]', error.message));
   startEngine();
   setInterval(push, 15000).unref();
@@ -456,6 +479,8 @@ app.whenReady().then(async () => {
 app.on('window-all-closed', () => app.quit());
 app.on('before-quit', (event) => {
   pads.stop();
+  reader.stop();
+  followSignIn(false);
   if (quitting || !engine || !engine.child) return;
   event.preventDefault();
   quitting = true;

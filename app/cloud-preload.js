@@ -18,11 +18,40 @@ let x = innerWidth / 2, y = innerHeight / 2, wasClick = false, wasB = false, was
 let streaming = false, streamed = false, idle = 0, checkAt = 0, shown = false, covered = null;
 let menu = null; // {at, held} while open over a running stream, {closing} until the buttons are up again
 
-// The game must not react to buttons that are meant for the menu. This runs in the page's own world.
+// The game must not react to buttons that are meant for the menu. And when Chromium misses the controller
+// in use, the page gets it from PassDeck, in place of the others like it. This runs in the page's own world.
+let own = null;
+if (TOP) ipcRenderer.on('pad', (_event, pad) => {
+  own = pad && { axes: pad.axes, buttons: pad.buttons.map((value) => ({ pressed: value > 0.12, value })) };
+  if (onXbox) dispatchEvent(new CustomEvent('passdeck-pad', { detail: JSON.stringify(pad) }));
+});
 if (TOP && onXbox) {
   webFrame.executeJavaScript(`(() => {
-    const real = Navigator.prototype.getGamepads;
-    let quiet = false;
+    const chromium = Navigator.prototype.getGamepads;
+    let quiet = false, own = null, ids = [];
+    const still = { type: 'dual-rumble', effects: ['dual-rumble'], playEffect: async () => 'complete', reset: async () => 'complete' };
+    addEventListener('passdeck-pad', (e) => {
+      const pad = JSON.parse(e.detail), before = own;
+      if (pad) ids = pad.ids;
+      own = pad && { id: 'Xbox 360 Controller (STANDARD GAMEPAD Vendor: 045e Product: 028e)', index: 0, connected: true, mapping: 'standard',
+        timestamp: performance.now(), vibrationActuator: still, axes: pad.axes, buttons: pad.buttons.map((value) => ({ pressed: value > 0.12, touched: value > 0, value })) };
+      if (own) own.index = place(others());
+      if (!own === !before) return;
+      const change = new Event(own ? 'gamepadconnected' : 'gamepaddisconnected');
+      change.gamepad = own || { ...before, connected: false };
+      dispatchEvent(change);
+    });
+    const twin = (p) => { const id = /Vendor: (\\w+) Product: (\\w+)/.exec(p.id); return !!id && ids.includes(id[1] + ':' + id[2]); };
+    // Chromium mixes them up in what it announces too.
+    for (const name of ['gamepadconnected', 'gamepaddisconnected']) addEventListener(name, (e) => { if (own && e.isTrusted && twin(e.gamepad)) e.stopImmediatePropagation(); }, true);
+    const others = () => Array.from(chromium.call(navigator), (p) => (p && !twin(p) ? p : null));
+    const place = (pads) => { const free = pads.indexOf(null); return free < 0 ? pads.length : free; };
+    const real = function () {
+      if (!own) return chromium.call(this);
+      const pads = others();
+      pads[own.index] = own;
+      return pads;
+    };
     addEventListener('passdeck-menu-open', () => { quiet = true; });
     addEventListener('passdeck-menu-closed', () => { quiet = false; });
     Navigator.prototype.getGamepads = function getGamepads() {
@@ -143,8 +172,22 @@ async function keyboard(el) {
 }
 const focused = () => { let el = document.activeElement; while (el && el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement; return editable(el) ? el : null; };
 addEventListener('click', (e) => { const el = e.composedPath()[0]; if (e.isTrusted && editable(el)) keyboard(el); }, true);
-// During a stream, a text field only appears because the game asks for text.
-addEventListener('focusin', (e) => { const el = e.composedPath()[0]; if (streaming && !menu && editable(el)) keyboard(el); }, true);
+// During a stream, a text field only appears because the game asks for text. Sign-in pages put the cursor
+// into their field themselves, on every step. Once per field there: closing the keyboard may bring the focus back.
+const met = new WeakSet();
+addEventListener('focusin', (e) => {
+  const el = e.composedPath()[0];
+  if (menu || !editable(el)) return;
+  if (streaming) { keyboard(el); return; }
+  if (!TOP || onXbox) return;
+  setTimeout(() => { // the page may still be moving, or going on to another field
+    const r = el.getBoundingClientRect();
+    if (met.has(el) || focused() !== el || !r.width) return;
+    met.add(el);
+    x = r.x + r.width / 2; y = r.y + r.height / 2; // A would otherwise click beside it and take the cursor away
+    keyboard(el);
+  }, 400);
+}, true);
 
 // A finger on the screen brings up the way out during a stream; elsewhere it is always there.
 addEventListener('pointerdown', (e) => { if (e.pointerType === 'touch') exitUntil = performance.now() + 4000; }, true);
@@ -157,7 +200,7 @@ function frame(now) {
   requestAnimationFrame(frame);
   const dt = Math.min(50, now - last); last = now;
   mount();
-  const pads = [...navigator.getGamepads()].filter(Boolean);
+  const pads = [own, ...navigator.getGamepads()].filter(Boolean);
   const down = (i) => pads.some((p) => p.buttons[i] && p.buttons[i].pressed);
   if (menu) driveMenu(pads, down);
   else if (down(8) && down(9)) {
