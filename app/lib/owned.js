@@ -34,8 +34,8 @@ function combine(products, details) {
     const g = known.get(p.productId) || {
       id: p.productId, ids: [p.productId], title: p.title, publisher: p.publisher || '', categories: p.categories || [], features: [], released: null, age: null,
       eaPlay: false, xboxTitleId: p.xboxTitleId || null, price: null, poster: picture(p.posterUrl), hero: picture(p.heroUrl), tile: picture(p.squareUrl), pc: null, cloud: null };
-    const pc = p.installability === 'unsupported' ? null : g.pc || (p.installability === 'supported' ? { id: p.productId, bytes: 0 } : null);
-    return { ...g, pc, owned: true };
+    const pc = p.installability === 'unsupported' || g.original ? null : g.pc || (p.installability === 'supported' ? { id: p.productId, bytes: 0 } : null);
+    return { ...g, pc, emulated: p.installability === 'unsupported' ? null : g.emulated || null, owned: true };
   });
 }
 

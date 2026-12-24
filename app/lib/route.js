@@ -13,6 +13,11 @@ function findDownload(game, downloads = []) {
   return downloads.find((d) => ACTIVE.has(d.status) && d.kind !== 'content' && ids.has(d.productId)) || null;
 }
 
+/** Whether the engine would start this install. It says so itself for a "staged" one: see staged.js. */
+function startable(game) {
+  return !!game && (game.installState === 'ready' || (game.installState === 'staged' && game.launchAvailable === true));
+}
+
 /** 0 to 1, or null while the engine is still working out the size. After a restart it only knows what is done, so `about` fills in. */
 function progressOf(download, about) {
   if (!download) return null;
@@ -29,6 +34,7 @@ function controlsOf(download) {
  * @returns {{primary:string, secondary:string[], note:string, installed:object|null, download:object|null, progress:number|null}}
  * Actions: play | cloud | install | downloads | remove | buy | none
  * A game marked `shop` is neither in Game Pass nor owned, so it can only be bought.
+ * One marked `original` is an original Xbox game, whose PC version the usual engine cannot start yet.
  */
 function decide(game, state) {
   const installed = findInstalled(game, state.games);
@@ -38,7 +44,7 @@ function decide(game, state) {
   const cloud = !!game.cloud && online;
   const result = (primary, secondary, note) => ({ primary, secondary: secondary.filter(Boolean), note, installed, download, progress });
 
-  if (installed && installed.installState === 'ready' && !installed.updateIncomplete && !(download && download.kind === 'update')) {
+  if (startable(installed) && !installed.updateIncomplete && !(download && download.kind === 'update')) {
     return result('play', [cloud && 'cloud', 'remove'], 'Installed on this device');
   }
   if (download) {
@@ -46,6 +52,9 @@ function decide(game, state) {
     return cloud
       ? result('cloud', ['downloads'], `${verb}. Play it from the cloud while you wait.`)
       : result('downloads', [], verb);
+  }
+  if (installed && installed.installState === 'staged') {
+    return result(cloud ? 'cloud' : 'none', ['remove'], `Downloaded, but it cannot start on this device yet${cloud ? '. Play it from the cloud' : ''}`);
   }
   if (installed) return result('downloads', [cloud && 'cloud', 'remove'], 'This install is not finished');
   if (!online) return result('none', [], game.pc ? 'Connect to the internet to install this game' : 'Cloud games need an internet connection');
@@ -56,10 +65,10 @@ function decide(game, state) {
   const canInstall = !!game.pc && state.downloadsEnabled !== false;
   const buy = !game.owned && game.price && game.price.now > 0 && 'buy';
   const blocked = canInstall && !!game.pc.blocked;
-  if (cloud) return result('cloud', [canInstall && 'install', buy], blocked ? 'Play it from the cloud' : canInstall ? 'Play now, or install it on this device' : 'Cloud only');
+  if (cloud) return result('cloud', [canInstall && 'install', buy], blocked ? 'Play it from the cloud' : canInstall ? 'Play now, or install it on this device' : game.original ? 'Plays from the cloud. It cannot be installed here yet' : 'Cloud only');
   if (blocked) return result('none', ['install', buy], 'Its anti-cheat blocks SteamOS');
   if (canInstall) return result('install', [buy], 'Download only');
-  return result('none', [], game.pc ? 'Downloads are turned off' : game.owned ? 'You own it, but it only runs on an Xbox console' : 'Not available on this device');
+  return result('none', [], game.pc ? 'Downloads are turned off' : game.original ? 'Original Xbox games cannot be installed here yet' : game.owned ? 'You own it, but it only runs on an Xbox console' : 'Not available on this device');
 }
 
 /** Picks the library with the most free space that fits; keeps the default when it fits. */
@@ -74,5 +83,5 @@ function pickLibrary(plan, need) {
 const GENRES = ['Action & adventure', 'Role playing', 'Shooter', 'Simulation', 'Strategy', 'Platformer', 'Family & kids', 'Sports', 'Racing & flying',
   'Classics', 'Puzzle & trivia', 'Fighting', 'Card & board', 'Multi-Player Online Battle Arena', 'Music'];
 
-const Route = { GENRES, decide, findInstalled, findDownload, progressOf, controlsOf, pickLibrary };
+const Route = { GENRES, decide, startable, findInstalled, findDownload, progressOf, controlsOf, pickLibrary };
 if (typeof module === 'object') module.exports = Route; // the page loads this file directly

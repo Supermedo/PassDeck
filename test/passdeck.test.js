@@ -15,9 +15,11 @@ const { Owned, read: readOwned, combine } = require('../app/lib/owned');
 const { SteamLibrary, playArgument, clean } = require('../app/lib/steam');
 const { PadWatch, PadReader, buttonNumbers } = require('../app/lib/pads');
 const { readQualities, readPieces, choose } = require('../app/ui/trailer');
-const { decide, pickLibrary, progressOf, controlsOf } = require('../app/lib/route');
+const { decide, startable, pickLibrary, progressOf, controlsOf } = require('../app/lib/route');
 const { parseBrowsers, parseMounts, steamKeyboard } = require('../app/lib/system');
 const { Settings } = require('../app/lib/settings');
+const { isStaged, removeStaged } = require('../app/lib/staged');
+const { Updater, readRelease, newer, plain } = require('../app/lib/update');
 // cloud.js only needs Electron once a window exists.
 const load = Module._load;
 Module._load = (name, ...rest) => (name === 'electron' ? {} : load(name, ...rest));
@@ -41,6 +43,11 @@ const cases = [
   ['streams while it downloads', both, { downloads: [{ productId: 'B', status: 'running', downloadedBytes: 1, totalBytes: 4 }] }, 'cloud', ['downloads']],
   ['PC only, downloading', { ids: ['B'], cloud: null, pc: { id: 'B' } }, { downloads: [{ productId: 'B', status: 'paused' }] }, 'downloads', []],
   ['unfinished install', both, { games: [{ storeId: 'B', installState: 'incomplete' }] }, 'downloads', ['cloud', 'remove']],
+  ['downloaded, but the engine cannot start it', both, { games: [{ storeId: 'B', installState: 'staged' }] }, 'cloud', ['remove']],
+  ['the same without a cloud version', { ids: ['B'], cloud: null, pc: { id: 'B' } }, { games: [{ storeId: 'B', installState: 'staged' }] }, 'none', ['remove']],
+  ['downloaded, and this engine can start it', both, { games: [{ storeId: 'B', installState: 'staged', launchAvailable: true }] }, 'play', ['cloud', 'remove']],
+  ['original Xbox game', { ids: ['A'], cloud: { id: 'A' }, pc: null, original: true }, {}, 'cloud', []],
+  ['original Xbox game, not in the cloud', { ids: ['A'], cloud: null, pc: null, original: true }, {}, 'none', []],
   ['not installed and offline', both, { online: false }, 'none', []],
   ['downloads turned off', both, { downloadsEnabled: false }, 'cloud', []],
   ['anti-cheat blocks the PC version', { ids: ['B'], cloud: null, pc: { id: 'B', blocked: true } }, {}, 'none', ['install']],
@@ -95,6 +102,32 @@ test('catalog: joins store editions, keeps real editions and add-ons apart', () 
   assert.deepEqual(games.map((g) => g.title), ['Sea of Thieves', 'Other']);
   assert.deepEqual([games[0].cloud.id, games[0].pc.id, games[0].ids], [ID(1), ID(2), [ID(1), ID(2)]]);
   assert.deepEqual(rows(games, { recent: [ID(2), ID(1), 'gone'], popular: [], popularPc: [ID(4)] }), { recent: [ID(1)], popular: [ID(4)] });
+});
+
+test('catalog: original Xbox games are recognised by their package and not offered as a download', async () => {
+  const both = { availablePlatforms: ['PC', 'XCloud'], xCloudIsStreamable: true };
+  const products = Object.fromEntries([
+    raw(1, 'Morrowind', { ...both, pcDownloadSizeInBytes: 748984, consoleDownloadSizeInBytes: 1654775808 }),
+    raw(2, 'Launcher stub', { ...both, pcDownloadSizeInBytes: 10612736, consoleDownloadSizeInBytes: 5e10 }),
+    raw(3, 'Usual game', { ...both, pcDownloadSizeInBytes: 4e10, consoleDownloadSizeInBytes: 5e10 })].map((p) => [p.StoreId, p]));
+  const families = { [ID(1)]: 'Xbox360BackwardCompatibil.MorrowindGAMGOTYNAGAMGOT_ksqcvrsvwz2jp', [ID(2)]: 'Publisher.Stub_1' };
+  let full = [], broken = false;
+  const fetchFn = async (url, { body }) => {
+    const ids = JSON.parse(body).Products;
+    if (url.includes('hydration=PCHome')) { full = ids; if (broken) throw new Error('offline'); return { ok: true, json: async () => ({ Products: Object.fromEntries(ids.map((id) => [id, { PackageFamilyName: families[id] }])) }) }; }
+    return { ok: true, json: async () => ({ Products: products }) };
+  };
+  const ask = () => new Catalog({ file: '/nowhere', fetchFn }).products([ID(1), ID(2), ID(3)], q);
+  const games = await ask();
+  assert.deepEqual(full, [ID(1), ID(2)], 'only the doubtful ones are looked up');
+  assert.deepEqual(games.map((g) => [!!g.original, !!g.pc, !!g.cloud]), [[true, false, true], [false, true, true], [false, true, true]]);
+  assert.equal('consoleBytes' in games[0], false);
+  assert.deepEqual(games.map((g) => g.emulated), [{ id: ID(1), bytes: 0 }, undefined, undefined], 'its PC version is kept apart');
+  assert.equal(combine([{ productId: ID(1), title: 'Morrowind', installability: 'supported' }], games)[0].pc, null, 'nor when it is owned');
+  assert.deepEqual(combine([{ productId: ID(1), title: 'Morrowind', installability: 'supported' }], games)[0].emulated, { id: ID(1), bytes: 0 });
+  assert.equal(combine([{ productId: ID(1), title: 'Morrowind', installability: 'unsupported' }], games)[0].emulated, null, 'the engine has the last word');
+  broken = true;
+  assert.equal((await ask()).length, 3, 'without the extra answer the list still loads');
 });
 
 test('catalog: placeholder release dates are dropped', () => {
@@ -485,6 +518,42 @@ test('engine: install, play, read the save warning, play again, shut down', asyn
   assert.equal(e.status, 'stopped');
 });
 
+test('engine: a game it can only download is neither started nor deleted by it, so PassDeck deletes it', async (t) => {
+  const games = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'passdeck-games-')));
+  const make = (name, ...more) => { fs.mkdirSync(path.join(games, name, '.nexus-msixvc2'), { recursive: true }); for (const f of more) fs.writeFileSync(path.join(games, name, f), 'x'); };
+  make(`game-${ID(5)}`, 'game.bin');
+  make('another-game', 'keep.bin');
+  const e = fake({ FAKE_GAMES: games, FAKE_INSTALLED: `${ID(4)},${ID(5)}`, FAKE_STAGED: ID(5) });
+  t.after(async () => { await e.stop(); fs.rmSync(games, { recursive: true, force: true }); });
+  await e.start();
+  const [ready, stuck] = e.snapshot.games, rooms = e.snapshot.gameLibraries.locations, request = (...args) => e.request(...args);
+  assert.deepEqual([isStaged(ready), isStaged(stuck)], [false, true]);
+  await assert.rejects(e.request('launch-game', stuck.id), /cannot be launched yet/);
+  await assert.rejects(e.request('game-removal-preview', stuck.id), /Finish the interrupted/);
+  for (const wrong of [{ ...stuck, path: games }, { ...stuck, path: path.join(games, 'another-game', '.nexus-msixvc2') }, { ...stuck, path: path.join(games, 'missing') }, { ...stuck, path: 'another-game' }, { ...ready, path: stuck.path }]) {
+    await assert.rejects(removeStaged(request, wrong, rooms), /nothing was deleted/);
+  }
+  assert.equal(e.snapshot.games.length, 2);
+  await removeStaged(request, stuck, rooms);
+  assert.deepEqual([fs.readdirSync(games), (await until(e, (s) => s.games.length === 1)).games[0].id], [['another-game'], ready.id]);
+});
+
+test('engine: one that can start original Xbox games starts them, and PassDeck still deletes them', async (t) => {
+  const games = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'passdeck-games-')));
+  fs.mkdirSync(path.join(games, `game-${ID(5)}`, '.nexus-msixvc2'), { recursive: true });
+  const e = fake({ FAKE_GAMES: games, FAKE_INSTALLED: ID(5), FAKE_STAGED: ID(5), FAKE_STARTS: '1', FAKE_SAVED: '1' });
+  t.after(async () => { await e.stop(); fs.rmSync(games, { recursive: true, force: true }); });
+  await e.start();
+  const [game] = e.snapshot.games;
+  assert.deepEqual([isStaged(game), startable(game)], [true, true]);
+  await e.request('launch-game', game.id);
+  await until(e, (s) => s.gameOperation && s.gameOperation.status === 'running');
+  await e.request('cancel-game');
+  await until(e, (s) => !s.gameOperation || s.gameOperation.status !== 'running');
+  await removeStaged((...args) => e.request(...args), game, e.snapshot.gameLibraries.locations);
+  assert.deepEqual(fs.readdirSync(games), []);
+});
+
 test('engine: a download shows no size, then progress; it pauses, and what a restart left can be resumed', async (t) => {
   const e = fake({ FAKE_SPEED: '5', FAKE_UNFINISHED: ID(6) });
   t.after(() => e.stop()); // also when a check fails, or the run would never end
@@ -520,6 +589,172 @@ test('engine: a missing program is reported, not thrown away', async () => {
   assert.equal(e.status, 'failed');
 });
 
+// ---------------------------------------------------------------- PassDeck's own updates
+
+const FILES = 'https://github.com/Supermedo/PassDeck/releases/download/';
+const release = (version, extra = {}, asset = {}) => ({ tag_name: `v${version}`, body: '## New\n- **Faster** [start](https://x.y)', assets: [
+  { name: `passdeck-${version}.tar.gz`, size: 9, digest: `sha256:${'a'.repeat(64)}`, browser_download_url: `${FILES}v${version}/passdeck-${version}.tar.gz`, ...asset }], ...extra });
+
+test('updates: only a later version counts', () => {
+  for (const [a, b, want] of [['0.5.1', '0.5.0', true], ['0.10.0', '0.9.9', true], ['1.0.0', '0.99.0', true], ['0.5.0', '0.5.0', false], ['0.4.9', '0.5.0', false], ['0.5', '0.4.0', false], ['0.6.0-beta', '0.5.0', false], [undefined, '0.5.0', false]]) assert.equal(newer(a, b), want, `${a} ${b}`);
+});
+
+test('updates: a release needs a package of its own version, with a checksum, from this project', () => {
+  const good = readRelease(release('0.5.1'));
+  assert.deepEqual([good.version, good.size, good.notes], ['0.5.1', 9, 'New\n• Faster start']);
+  for (const bad of [null, {}, { tag_name: 'v0.5.1' }, release('0.5.1', { draft: true }), release('0.5.1', { prerelease: true }), release('0.5.1', { tag_name: 'nightly' }), release('0.5.1', { tag_name: 'v0.5.2' }),
+    release('0.5.1', {}, { digest: null }), release('0.5.1', {}, { digest: 'sha256:12' }), release('0.5.1', {}, { size: 1e9 }), release('0.5.1', {}, { size: 0 }),
+    release('0.5.1', {}, { browser_download_url: 'https://github.com/someone/else/releases/download/v0.5.1/passdeck-0.5.1.tar.gz' })]) assert.equal(readRelease(bad), null, JSON.stringify(bad));
+  assert.equal(plain('a <!-- hidden --> ![shot](x.png)\n\n\n\n`b`'), 'a\n\nb'.replace('a', 'a  '));
+});
+
+const updater = (t, reply, extra = {}) => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'passdeck-update-'));
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const seen = [];
+  const u = new Updater({ dataDir, current: '0.5.0', supported: true, onChange: () => seen.push(u.state.status), fetchFn: async (url) => { if (reply instanceof Error) throw reply; return reply(url); }, ...extra });
+  return { u, dataDir, seen };
+};
+const json = (body, status = 200) => () => new Response(JSON.stringify(body), { status });
+
+test('updates: finds nothing, asks before downloading when that is wanted, and says why it failed', async (t) => {
+  const none = updater(t, json({}, 404));
+  await none.u.check({ asked: true });
+  assert.equal(none.u.view().status, 'latest');
+  const old = updater(t, json(release('0.5.0')));
+  await old.u.check();
+  assert.equal(old.u.view().status, 'latest');
+  const manual = updater(t, json(release('0.5.1')), { automatic: () => false });
+  await manual.u.check({ asked: true });
+  assert.deepEqual([manual.u.view().status, manual.u.view().version], ['available', '0.5.1']);
+  await manual.u.tick();
+  assert.deepEqual(manual.seen, ['checking', 'available']); // it does not look by itself
+  const busy = updater(t, json({}, 403));
+  await assert.rejects(busy.u.check({ asked: true }), /too many questions/);
+  assert.equal(busy.u.view().status, 'failed');
+  const offline = updater(t, new TypeError('fetch failed'));
+  await assert.rejects(offline.u.check(), /could not be reached/);
+  assert.equal(offline.u.view().status, 'idle'); // nobody asked, so nothing is shown
+});
+
+test('updates: a damaged download is thrown away and changes nothing', async (t) => {
+  for (const body of ['123456789', '12', '1234567890123']) {
+    const { u, dataDir } = updater(t, (url) => (url.startsWith(FILES) ? new Response(body) : new Response(JSON.stringify(release('0.5.1')))));
+    await assert.rejects(u.check({ asked: true }), /damaged/);
+    assert.equal(u.view().status, 'failed');
+    assert.deepEqual(fs.readdirSync(dataDir), []);
+  }
+});
+
+test('updates: a version that did not start here is left alone until the next one, or until the player asks', async (t) => {
+  const { u, dataDir, seen } = updater(t, json(release('0.5.1')), { automatic: () => true });
+  fs.writeFileSync(path.join(dataDir, 'skipped'), '0.5.1\n');
+  await u.check();
+  assert.deepEqual([u.view().status, u.view().skipped, seen.includes('downloading')], ['idle', '0.5.1', false]);
+  fs.writeFileSync(path.join(dataDir, 'skipped'), '0.4.9\n'); // long ago
+  assert.equal(u.view().skipped, null);
+});
+
+test('updates: never while playing, and not more often than every six hours', async (t) => {
+  let asked = 0, playing = true, now = 1e12;
+  const { u } = updater(t, () => { asked++; return new Response('{}', { status: 404 }); }, { allowed: () => !playing, now: () => now });
+  await u.tick(); assert.equal(asked, 0);
+  playing = false;
+  await u.tick(); await u.tick(); assert.equal(asked, 1);
+  now += 7 * 3600e3;
+  await u.tick(); assert.equal(asked, 2);
+});
+
+/** A small PassDeck: its "Electron" is a script that follows `plan`, one word per start. */
+const install = (t, version = '0.5.0') => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'passdeck-start-')), data = path.join(home, '.local/share/passdeck');
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const app = (at, v) => { fs.mkdirSync(path.join(at, 'app'), { recursive: true }); fs.writeFileSync(path.join(at, 'app/package.json'), `{\n  "name": "passdeck",\n  "version": "${v}"\n}\n`); };
+  for (const dir of ['bin', 'electron', 'engine']) fs.mkdirSync(path.join(data, dir), { recursive: true });
+  app(data, version);
+  fs.copyFileSync(path.join(__dirname, '../installer/deck/passdeck.sh'), path.join(data, 'bin/passdeck'));
+  fs.chmodSync(path.join(data, 'bin/passdeck'), 0o755);
+  fs.writeFileSync(path.join(data, 'electron/electron'), `#!/bin/bash
+v=$(sed -n 's/.*"version": "\\(.*\\)".*/\\1/p' "$1/package.json"); echo "$v$([ -e trial ] && echo " trial $(cat trial)")\${2:+ $2}" >>started
+word=$(head -n 1 plan); sed -i 1d plan
+case "$word" in
+  works) rm -rf trial previous ;; closes) ;; crashes) exit 1 ;; hangs) sleep 30 ;;
+  restart) rm -rf trial previous; : >restart ;; long) rm -f trial; sleep 30 & trap 'kill $!; echo asked to stop >>started; exit 0' TERM; wait ;;
+esac
+`, { mode: 0o755 });
+  const next = (v) => { app(path.join(data, 'next'), v); fs.copyFileSync(path.join(data, 'bin/passdeck'), path.join(data, 'next/passdeck')); fs.chmodSync(path.join(data, 'next/passdeck'), 0o755); };
+  const start = (plan, ...args) => {
+    fs.writeFileSync(path.join(data, 'plan'), `${plan.split(' ').join('\n')}\n`); fs.writeFileSync(path.join(data, 'started'), '');
+    const { XDG_DATA_HOME, ...env } = process.env;
+    require('node:child_process').spawnSync('bash', [path.join(data, 'bin/passdeck'), ...args], { env: { ...env, HOME: home, PASSDECK_PATIENCE: '2' }, timeout: 20000 });
+    return fs.readFileSync(path.join(data, 'started'), 'utf8').trim().split('\n');
+  };
+  const left = () => ['next', 'previous', 'trial', 'restart'].filter((x) => fs.existsSync(path.join(data, x)));
+  const read = (name) => { try { return fs.readFileSync(path.join(data, name), 'utf8').trim(); } catch { return null; } };
+  return { home, data, next, start, left, read };
+};
+const linux = { skip: process.platform !== 'linux' };
+
+test('start script: an update goes in at the next start, and PassDeck can ask to start again', linux, (t) => {
+  const p = install(t);
+  assert.deepEqual(p.start('works', '--play=9N0000000001'), ['0.5.0 --play=9N0000000001']);
+  p.next('0.5.1');
+  assert.deepEqual(p.start('works', '--play=9N0000000001'), ['0.5.1 trial 1 --play=9N0000000001']);
+  assert.deepEqual(p.left(), []);
+  p.next('0.5.2');
+  fs.renameSync(path.join(p.data, 'next'), path.join(p.data, 'later'));
+  fs.appendFileSync(path.join(p.data, 'electron/electron'), 'if [ -d later ]; then mv later next; fi\n'); // it arrives while PassDeck is open
+  assert.deepEqual(p.start('restart works', '--play=9N0000000001'), ['0.5.1 --play=9N0000000001', '0.5.2 trial 1']);
+  assert.deepEqual(p.left(), []);
+});
+
+test('start script: a version that crashes, hangs or never shows itself is taken back', linux, (t) => {
+  for (const [plan, want] of [['crashes works', ['0.5.1 trial 1', '0.5.0']], ['hangs works', ['0.5.1 trial 1', '0.5.0']]]) {
+    const p = install(t);
+    p.next('0.5.1');
+    assert.deepEqual(p.start(plan), want);
+    assert.deepEqual([p.left(), p.read('skipped')], [[], '0.5.1']);
+    assert.deepEqual(p.start('crashes'), ['0.5.0']); // a crash of a version that is known to work changes nothing
+  }
+  const p = install(t);
+  p.next('0.5.1');
+  assert.deepEqual(p.start('closes'), ['0.5.1 trial 1']); // closed at once: no verdict yet
+  assert.deepEqual(p.start('closes'), ['0.5.1 trial 2']);
+  assert.deepEqual(p.start('works'), ['0.5.0']);
+});
+
+test('start script: losing power at any step of an update loses nothing', linux, (t) => {
+  const at = ['mkdir previous', 'cp -p bin/passdeck previous/passdeck', ': >next/begun', 'mv app previous/app', 'mv next/app app', 'echo 0 >trial', 'mv -f next/passdeck bin/passdeck', 'rm next/begun', 'rmdir next'];
+  for (let i = 0; i <= at.length; i++) {
+    const p = install(t);
+    p.next('0.5.1');
+    execFileSync('bash', ['-ec', at.slice(0, i).join('\n') || ':'], { cwd: p.data });
+    assert.deepEqual(p.start('works'), ['0.5.1 trial 1'], `after step ${i}`);
+    assert.ok(!fs.existsSync(path.join(p.data, 'next/app')) && p.read('bin/passdeck'), `after step ${i}`);
+  }
+  const back = ['echo 0.5.1 >skipped; echo back >trial', 'rm -rf app', 'mv previous/app app', 'mv -f previous/passdeck bin/passdeck', 'rm -rf previous'];
+  for (let i = 1; i <= back.length; i++) {
+    const p = install(t, '0.5.1');
+    execFileSync('bash', ['-ec', `mkdir -p previous/app; echo '  "version": "0.5.0"' >previous/app/package.json; cp -p bin/passdeck previous/\n${back.slice(0, i).join('\n')}`], { cwd: p.data });
+    assert.deepEqual([p.start('works'), p.left(), p.read('skipped')], [['0.5.0'], [], '0.5.1'], `going back, after step ${i}`);
+  }
+});
+
+test('start script: files stay as they are while another PassDeck is open, and Steam can still end it', linux, async (t) => {
+  const p = install(t), { XDG_DATA_HOME, ...env } = process.env;
+  fs.writeFileSync(path.join(p.data, 'plan'), 'long\nworks\n');
+  const first = require('node:child_process').spawn('bash', [path.join(p.data, 'bin/passdeck')], { env: { ...env, HOME: p.home } });
+  for (let i = 0; i < 50 && !p.read('started'); i++) await new Promise((r) => setTimeout(r, 100));
+  p.next('0.5.1');
+  assert.deepEqual(p.start('works'), ['0.5.0']);
+  assert.deepEqual(p.left(), ['next']);
+  const ended = new Promise((r) => first.on('exit', (code) => r(code)));
+  first.kill('SIGTERM');
+  assert.equal(await ended, 0);
+  assert.match(p.read('started'), /asked to stop/);
+  assert.deepEqual(p.start('works'), ['0.5.1 trial 1']);
+});
+
 // ---------------------------------------------------------------- the pieces agree with each other
 
 test('every call the interface makes is allowed by the preload and answered by the app', () => {
@@ -531,6 +766,28 @@ test('every call the interface makes is allowed by the preload and answered by t
   // Direct calls, plus the setup page's ['job-name', 'Label'] buttons, which are always hyphenated.
   const used = [...ui.matchAll(/\bcall\('([\w-]+)'/g), ...ui.matchAll(/\['([a-z]+(?:-[a-z]+)+)', '[A-Z]/g)].map((m) => m[1]);
   assert.deepEqual([...new Set(used)].sort(), [...allowed].sort());
+});
+
+test('an original Xbox game can only be installed where the engine can start it', () => {
+  const page = (originals, installed = []) => {
+    const context = require('node:vm').createContext({ Route: { ...require('../app/lib/route') }, Intl });
+    require('node:vm').runInContext(`${read('app/ui/pages.js')}\n;globalThis.ui = { App, index, routeOf };`, context);
+    const { App, index, routeOf } = context.ui;
+    App.S = { engine: { originals }, games: installed, downloads: [] };
+    App.pass = [{ id: 'A', ids: ['A'], title: 'Morrowind', original: true, emulated: { id: 'A', bytes: 0 }, pc: null, cloud: { id: 'A' } }];
+    App.owned = [{ id: 'C', ids: ['C'], title: 'Fuzion Frenzy', original: true, emulated: { id: 'C', bytes: 0 }, pc: null, cloud: null, owned: true }];
+    index();
+    return ['A', 'C'].map((id) => { const r = routeOf(App.byId.get(id)); return [r.primary, ...r.secondary].join(); });
+  };
+  assert.deepEqual(page(false), ['cloud', 'none']);
+  assert.deepEqual(page(true), ['cloud,install', 'install']);
+  assert.deepEqual(page(true, [{ storeId: 'A', installState: 'staged', launchAvailable: true }])[0], 'play,cloud,remove');
+});
+
+test('a release has notes for this version, and the app starts through start.js', () => {
+  const { version, main } = JSON.parse(read('app/package.json'));
+  assert.match(read('CHANGELOG.md'), new RegExp(`^## ${version.replaceAll('.', '\\.')}$`, 'm'));
+  assert.equal(main, 'start.js');
 });
 
 test('every button on a page has something to do', () => {

@@ -6,7 +6,7 @@ install PC games, in one controller-first app. You never need Desktop Mode, not 
 PassDeck is unofficial. It is not made or approved by Microsoft, Xbox or Valve. You need your
 own Game Pass subscription.
 
-**Status: 0.4. Used on one real Steam Deck, running Anatase, and one ROG Ally, running Bazzite; not yet tried on SteamOS.** See [What was tested](#what-was-tested).
+**Status: 0.5. Used on one real Steam Deck, running Anatase, and one ROG Ally, running Bazzite; not yet tried on SteamOS.** See [What was tested](#what-was-tested).
 
 ![PassDeck's Home tab, with popular Game Pass games](docs/screenshots/home.jpg)
 
@@ -27,8 +27,9 @@ You need a Windows PC and the Deck on the same home network.
    request on the Deck within 30 seconds.
 4. When it is done, open **Library > Non-Steam > PassDeck**.
 
-Run the same file again to update. Close PassDeck on the Deck first. An update also replaces PassDeck's
-own artwork in Steam, but never a picture you chose yourself.
+That is needed only once. From then on PassDeck [updates itself](#updates). Coming from a version before 0.5?
+Those cannot do that yet, so download the ZIP once more and run the same file again. Close PassDeck on the
+Deck first. This also replaces PassDeck's own artwork in Steam, but never a picture you chose yourself.
 
 **No "Pair new host", or not SteamOS (Bazzite, for example)?** If SSH is on, the installer offers to use
 the password of the device's own user instead. You type it into Windows' own SSH program, once.
@@ -59,6 +60,22 @@ Options, for a PowerShell window in this folder:
 
 If PowerShell says that scripts are disabled, use `& '.\Install PassDeck.cmd' -Remove` instead; it
 takes the same options.
+
+## Updates
+
+PassDeck looks for a new version on this page's [releases](https://github.com/Supermedo/PassDeck/releases) a few times
+a day, downloads it while you are not playing, and starts it the next time you open PassDeck. A green
+**Update** button at the top starts it right away. Your settings, sign-ins and games stay as they are.
+
+- **Settings > PassDeck** shows your version, looks for a new one when you ask, and has a switch for
+  **Automatic updates**. With the switch off, PassDeck downloads nothing until you press Update.
+- A download that does not match GitHub's checksum is thrown away.
+- If a new version does not start on your device, PassDeck goes back to the one before it by itself and waits
+  for the next.
+- Now and then an update also brings a new Electron or download engine, which takes longer.
+
+GitHub sees your network address when PassDeck asks, as with any website. PassDeck sends nothing about you or
+your device.
 
 ## Use
 
@@ -140,6 +157,8 @@ What it does for you:
 - **Many PC games will not run.** Support for Game Pass PC games on Linux is new. The engine does the
   work, and PassDeck cannot fix a game it does not support.
 - Games with strict anti-cheat usually do not run when installed. Many can be streamed.
+- **Original Xbox games, such as Morrowind and Fuzion Frenzy, only play from the cloud.** The engine can download
+  their PC versions but [not start them yet](https://github.com/domsvoboda/nexus-launcher/issues/222), so PassDeck does not offer the download.
 - Microsoft can change its pages or services at any time and break either half.
 - Streaming needs a Game Pass plan and region that include cloud play. For many games you own, Microsoft
   asks for a plan as well.
@@ -153,9 +172,10 @@ What it does for you:
 On a real Steam Deck running Anatase: installing PassDeck 0.1 to 0.4.2, and with 0.1 streaming and playing
 installed games. What is new in 0.3 and 0.4 has not been confirmed there yet.
 
-On a real ROG Ally running Bazzite: installing PassDeck 0.4 to 0.4.2, moving around in PassDeck with the Ally's
+On a real ROG Ally running Bazzite: installing PassDeck 0.4 to 0.5.0, moving around in PassDeck with the Ally's
 own controller (needs 0.4.1), and the Steam keyboard opening by itself on Microsoft's sign-in page (needs
 0.4.2). In cloud games there is no vibration when Steam shows several controllers, as it does on the Ally.
+The engine there downloaded two versions of Morrowind for the original Xbox and refused to start either.
 
 On a PC, with Fedora Linux in WSL:
 
@@ -171,10 +191,12 @@ On a PC, with Fedora Linux in WSL:
   in place of the browser for the downloads sign-in, against a stand-in Steam.
 - Adding games to Steam, against a stand-in Steam, and starting them from there: streamed and installed,
   while PassDeck is closed, idle or already streaming.
+- Updates, against a stand-in GitHub: found and installed by itself and by hand, with a new download engine,
+  damaged downloads, a version that crashes or hangs, and losing power at every step.
 - The installer: pairing with Valve's own service code, install, update, fallback and uninstall, with SSH
   and Steam as stand-ins.
 
-Not tested: pairing with a real SteamOS device, a completed purchase, the list of owned games with a real
+Not tested: an update on a real device, pairing with a real SteamOS device, a completed purchase, the list of owned games with a real
 account, and progress of a real download.
 
 ## Develop
@@ -185,11 +207,14 @@ node --test
 
 This needs Node 22 or newer. There are no packages to install.
 
+A new version: raise `version` in `app/package.json`, describe it in `CHANGELOG.md`, commit, push, and run
+`node dev/release.js --publish`. Every PassDeck from 0.5 on gets it from there, so try it on a device first.
+
 | Folder | Holds |
 | --- | --- |
-| `app/` | The Electron app. `lib/route.js` decides what the main button does; `lib/steam.py` talks to Steam |
-| `installer/` | The Windows script, and `deck/` with what runs on the Deck |
-| `dev/` | A stand-in download engine for working without an account, and `art.js`, which draws the icon and Steam artwork |
+| `app/` | The Electron app. `lib/route.js` decides what the main button does; `lib/steam.py` talks to Steam; `lib/update.js` gets new versions |
+| `installer/` | The Windows script, and `deck/` with what runs on the Deck. `deck/passdeck.sh` starts PassDeck and puts updates in place |
+| `dev/` | A stand-in download engine for working without an account, `art.js`, which draws the icon and Steam artwork, and `release.js` |
 
 ## Built on
 

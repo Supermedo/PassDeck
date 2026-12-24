@@ -90,6 +90,9 @@ function drawChrome() {
     now.innerHTML = `<span>${icon('down')}${t.percent || t.state}</span>${bar(t.p, true)}`;
     morph($('activity'), now.content);
   }
+  // An update that is ready has its button at the top, unless a download is shown there.
+  $('update').hidden = !!run || App.S.update.status !== 'ready' || ['welcome', 'start'].includes(page);
+  if (!$('update').innerHTML) $('update').innerHTML = `${icon('down')}Update`;
   $('clock').textContent = new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
 }
 
@@ -349,7 +352,7 @@ function removeGame(own) {
   return attempt(async () => {
     const p = await call('remove-preview', { gameId: own.id });
     if (!p.deleteReview) return say('PassDeck cannot remove this one, because it has add-ons or was imported.', 'bad');
-    return choose(`Uninstall ${own.title}?`, 'This deletes the installed files. Saves that are not in the cloud can be lost.',
+    return choose(`Uninstall ${own.title}?`, p.staged ? 'This deletes its files. It never ran on this device, so there are no saves here to lose.' : 'This deletes the installed files. Saves that are not in the cloud can be lost.',
       [{ id: 'no', name: 'Keep it', first: true }, { id: 'yes', name: 'Uninstall', bad: true }],
       (id) => id === 'yes' && attempt(async () => { await call('remove', { gameId: own.id, review: p.deleteReview }); say(`${own.title} was uninstalled.`, 'good'); }));
   });
@@ -422,8 +425,23 @@ const acts = {
   'sign-out': () => sure('Sign out of downloads?', 'Installed games stay on this device.', 'Sign out', async () => { await call('sign-out'); App.owned = null; account = null; index(); paint(); }),
   lib: (id) => attempt(() => call('library-default', { id })),
   drive: (dir) => attempt(async () => { await call('library-add', { dir }); say('Drive added.', 'good'); }),
+  update: () => {
+    const { status, version } = App.S.update;
+    if (status === 'ready') return offerRestart();
+    if (status === 'available') return attempt(() => call('update-install'));
+    if (['checking', 'downloading', 'preparing'].includes(status)) return say(version ? `PassDeck ${version} is on its way.` : 'Looking for a new version.');
+    return attempt(async () => { await call('update-check'); if (App.S.update.status === 'latest') say(`PassDeck ${App.S.update.current} is the newest version.`, 'good'); });
+  },
+  news: () => choose(`New in PassDeck ${App.S.update.notes.version}`, App.S.update.notes.text, [{ id: 'ok', name: 'Close', first: true }], () => {}),
   quit: () => call('quit'),
 };
+function offerRestart() {
+  const { version, notes } = App.S.update;
+  choose(`PassDeck ${version} is ready`, notes && notes.version === version && notes.text ? notes.text : 'It takes a few seconds. Your settings, sign-ins and games stay as they are.', [
+    { id: 'now', name: 'Restart PassDeck now', first: true, text: App.S.downloads.some((d) => d.status === 'running') ? 'Your download goes on afterwards' : '' },
+    { id: 'later', name: 'Later', text: 'It starts the next time you open PassDeck' },
+  ], (pick) => pick === 'now' && attempt(() => call('update-restart')));
+}
 
 async function type(el) {
   const r = el.getBoundingClientRect();
@@ -581,6 +599,7 @@ window.passdeck.onState((state) => {
   if (before && before.start && !state.start && here().page === 'start') { stack = [{ page: 'home' }, { page: 'game', id: before.start.id }]; loadDetails(before.start.id); }
   const { signedIn, backend } = state.engine;
   if (signedIn && backend === 'ready' && account !== state.engine.account) { account = state.engine.account; loadOwned(true); }
+  if (before && before.update.status !== 'ready' && state.update.status === 'ready') say(`PassDeck ${state.update.version} is ready. It starts the next time you open PassDeck, or now with the Update button at the top.`, 'good');
   paint();
   continueStart();
   showRunning();
@@ -591,9 +610,10 @@ window.passdeck.onNotice(({ text, tone }) => say(text, tone));
 setInterval(() => App.S && drawChrome(), 20000);
 (async () => {
   App.S = await call('boot');
-  if (!(App.S.settings.market && App.S.settings.noticeAccepted)) { stack = [{ page: 'welcome' }]; return paint(true); }
+  if (!(App.S.settings.market && App.S.settings.noticeAccepted)) { stack = [{ page: 'welcome' }]; paint(true); return call('shown'); }
   if (App.S.start) { stack = [{ page: 'start' }]; index(); }
   paint(true);
+  call('shown');
   continueStart();
   await loadCatalog();
   loadStore();

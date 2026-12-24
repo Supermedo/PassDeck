@@ -1,7 +1,9 @@
 #!/bin/bash
 # Installs PassDeck for the current user on SteamOS. No root, no Desktop Mode, nothing
 # on the read-only system image. Run by the Windows installer over SSH; also works
-# from any shell:  install.sh [install|add-devkit|remove]
+# from any shell:  install.sh [install|prepare|add-devkit|remove]
+# "prepare" is for PassDeck's own updates: it builds this version beside the running one, and
+# passdeck.sh puts it in place at the next start.
 # Exit code 3: installed, but Steam did not confirm the new library entry.
 set -euo pipefail
 
@@ -34,43 +36,62 @@ unpack() { # zip folder
   else python3 -m zipfile -e "$1" "$2"; fi
 }
 
-# Every folder is prepared under $work and then moved into place, so an interrupted
-# update never leaves a half-written app behind.
+# Everything is built under $work and then moved into place, so an interrupted run never
+# leaves a half-written app behind.
 work="$data/update"
-swap() { # name
-  if [ -e "$data/$1" ]; then mv "$data/$1" "$work/old-$1"; fi
-  mv "$work/$1" "$data/$1"
-}
-
-install_all() {
+build() {
   [ "$(id -u)" != 0 ] || [ -n "${PASSDECK_ALLOW_ROOT:-}" ] || fail "run this as your normal user, not as root"
   [ "$(uname -m)" = x86_64 ] || fail "this needs a 64-bit x86 device"
-  mkdir -p "$data/bin" "$data/engine" "$share/applications"
+  mkdir -p "$data/bin"
   chmod 700 "$data"
+  exec 8>"$data/update.lock"
+  flock -n 8 || fail "PassDeck is getting another update ready. Try again in a few minutes."
   rm -rf "${data:?}/update"
   mkdir "$work"
-  [ "$(df --output=avail -k "$data" | tail -1)" -gt 1500000 ] || fail "about 1.5 GB of free space is needed"
 
-  if [ "$(cat "$data/electron/version" 2>/dev/null || true)" != "$electron_version" ]; then
+  local new_electron= room=200
+  if [ "$(cat "$data/electron/version" 2>/dev/null || true)" != "$electron_version" ]; then new_electron=1 room=1500; fi
+  [ "$(df --output=avail -m "$data" | tail -1)" -gt "$room" ] || fail "about $room MB of free space is needed"
+  if [ -n "$new_electron" ]; then
     say "Downloading Electron $electron_version (124 MB)"
     fetch "$electron_url" "$electron_sha" "$work/electron.zip"
     mkdir "$work/electron"
     unpack "$work/electron.zip" "$work/electron"
+    rm "$work/electron.zip"
     chmod +x "$work"/electron/{electron,chrome_crashpad_handler,chrome-sandbox} # Python's unzip drops this
-    swap electron
   fi
   if [ "$(checksum "$data/engine/Nexus-x86_64.AppImage" || true)" != "$engine_sha" ]; then
     say "Downloading Nexus Launcher $engine_version (20 MB)"
-    fetch "$engine_url" "$engine_sha" "$work/engine"
-    chmod +x "$work/engine"
-    mv "$work/engine" "$data/engine/Nexus-x86_64.AppImage"
+    mkdir "$work/engine"
+    fetch "$engine_url" "$engine_sha" "$work/engine/Nexus-x86_64.AppImage"
+    chmod +x "$work/engine/Nexus-x86_64.AppImage"
   fi
-
   say "Copying PassDeck"
   cp -r "$source/app" "$work/app"
-  swap app
-  install -m 755 "$here/passdeck.sh" "$data/bin/passdeck"
-  rm -rf "${data:?}/update"
+  install -m 755 "$here/passdeck.sh" "$work/passdeck"
+}
+
+prepare_update() {
+  build
+  bash -n "$work/passdeck" || fail "the new start script is damaged"
+  sync -f "$work" 2>/dev/null || sync
+  rm -rf "${data:?}/next"
+  mv "$work" "$data/next"
+  say "Ready for the next start"
+}
+
+install_all() {
+  build
+  local part
+  for part in electron engine app; do
+    [ -d "$work/$part" ] || continue
+    if [ -e "$data/$part" ]; then mv "$data/$part" "$work/old-$part"; fi
+    mv "$work/$part" "$data/$part"
+  done
+  mv -f "$work/passdeck" "$data/bin/passdeck"
+  # This version counts, not one that PassDeck had downloaded or was still trying out.
+  rm -rf "${data:?}"/{update,next,previous,trial,skipped}
+  mkdir -p "$share/applications"
   cat >"$entry" <<DESKTOP
 [Desktop Entry]
 Type=Application
@@ -100,6 +121,7 @@ remove_all() {
 
 case "${1:-install}" in
   install) install_all ;;
+  prepare) prepare_update ;;
   add-devkit) python3 "$source/app/lib/steam.py" add-devkit "$data/bin/passdeck" ;;
   remove) remove_all ;;
   *) fail "unknown command: $1" ;;

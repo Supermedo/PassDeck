@@ -9,15 +9,18 @@ const { Owned } = require('./lib/owned');
 const { SteamLibrary, playArgument } = require('./lib/steam');
 const { Settings } = require('./lib/settings');
 const { Cloud } = require('./lib/cloud');
+const { isStaged, stagedFolder, removeStaged } = require('./lib/staged');
 const { PadWatch, PadReader } = require('./lib/pads');
-const { pickLibrary, GENRES } = require('./lib/route');
+const { pickLibrary, startable, GENRES } = require('./lib/route');
+const { Updater } = require('./lib/update');
 const system = require('./lib/system');
 
 const LANGUAGE = 'en-US';
 const RUNTIME_POLICY = { allowCachyos: false, allowPrerelease: false };
 const home = app.getPath('home');
 const dataDir = process.env.PASSDECK_DATA || path.join(process.env.XDG_DATA_HOME || path.join(home, '.local/share'), 'passdeck');
-const engineImage = process.env.PASSDECK_ENGINE || path.join(dataDir, 'engine/Nexus-x86_64.AppImage');
+// An engine that can also start original Xbox games goes beside the usual one. Without it nothing changes.
+const engineImage = process.env.PASSDECK_ENGINE || ['engine-original/usr/bin/nexus', 'engine/Nexus-x86_64.AppImage'].map((x) => path.join(dataDir, x)).find((x, i) => i || fs.existsSync(x));
 
 fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
 app.setPath('userData', path.join(dataDir, 'browser'));
@@ -35,6 +38,13 @@ const catalog = new Catalog({ file: path.join(dataDir, 'catalog.json') });
 const store = new Store({ catalog });
 const owned = new Owned({ file: path.join(dataDir, 'owned.json'), catalog });
 const steam = new SteamLibrary({ dataDir });
+const updater = new Updater({
+  dataDir, current: app.getVersion(),
+  supported: process.platform === 'linux' && path.join(__dirname) === path.join(dataDir, 'app') && fs.existsSync(path.join(dataDir, 'bin/passdeck')),
+  automatic: () => settings.get('autoUpdate'),
+  allowed: () => !streaming && !playing && !direct && !quitting, // games come first
+  onChange: () => push(),
+});
 const wanted = steam.saved(playArgument(process.argv) || ''); // the game whose Steam entry started us
 let direct = wanted;           // while set, leaving that game closes PassDeck, like any game in Steam
 let window = null, cloud = null, engine = null, quitting = false;
@@ -69,6 +79,7 @@ function view() {
     engine: {
       status: !settings.get('downloads') ? 'off' : engine ? engine.status : 'stopped',
       error: engine && engine.error,
+      originals: engineImage.includes('engine-original'), // it can start original Xbox games
       backend: snap.nativeBackendVersion ? 'ready' : snap.backendBootstrap || null,
       signedIn: auth.stored === true, signingIn: auth.running === true, note: auth.running ? auth.note : null,
       account: auth.stored ? maskAccount(auth.username) : null,
@@ -79,6 +90,7 @@ function view() {
     downloads: snap.downloads || [],
     libraries: ((snap.gameLibraries && snap.gameLibraries.locations) || []).map((l) => ({ ...l, isDefault: !!l.default })),
     drives,
+    update: updater.view(),
     start: direct, // the game whose Steam entry started us, while it is the only thing on screen
     closing: quitting,
     steam: { available: steam.available, games: steam.games },
@@ -118,7 +130,10 @@ async function startEngine() {
     followSignIn(!!(snap.auth && snap.auth.running));
     push();
   });
-  engine.on('download-completed', (d) => notice(`${(d && d.title) || 'Your game'} is ready to play.`, 'good'));
+  engine.on('download-completed', (d) => {
+    const title = (d && d.title) || 'Your game', stuck = ((mine.snapshot && mine.snapshot.games) || []).some((g) => isStaged(g) && !startable(g) && d && g.id === d.id);
+    notice(stuck ? `${title} was downloaded, but it cannot start on this device yet.` : `${title} is ready to play.`, stuck ? 'bad' : 'good');
+  });
   try {
     await engine.start();
     await prepareProfile(mine);
@@ -143,7 +158,7 @@ function followSignIn(running) {
 /** Lets a Steam entry know at once whether to wait for the engine or to start the stream. */
 function rememberInstalled(games) {
   if (!Array.isArray(games)) return;
-  const ids = [...new Set(games.flatMap((g) => [g.storeId, g.offerProductId]).filter(Boolean))].sort();
+  const ids = [...new Set(games.filter((g) => !isStaged(g) || startable(g)).flatMap((g) => [g.storeId, g.offerProductId]).filter(Boolean))].sort();
   if (ids.join() !== settings.get('onDevice').join()) settings.set({ onDevice: ids });
 }
 
@@ -264,6 +279,8 @@ function showHub() {
 
 const str = (v, re) => { if (typeof v !== 'string' || !re.test(v)) throw new Error('Invalid request'); return v; };
 const ID = /^[A-Za-z0-9_-]{1,128}$/;
+const onDevice = (id) => ((engine.snapshot && engine.snapshot.games) || []).find((g) => g.id === id);
+const libraryRows = () => (engine.snapshot && engine.snapshot.gameLibraries && engine.snapshot.gameLibraries.locations) || [];
 const place = () => ({ market: settings.get('market') || 'US', language: LANGUAGE });
 
 const calls = {
@@ -292,7 +309,7 @@ const calls = {
   settings: async (patch) => {
     const clean = {};
     if ('market' in patch) clean.market = str(patch.market, /^[A-Z]{2}$/);
-    for (const k of ['downloads', 'slowDownloads', 'microphone', 'hardwareVideo', 'noticeAccepted']) if (k in patch) clean[k] = !!patch[k];
+    for (const k of ['downloads', 'slowDownloads', 'microphone', 'hardwareVideo', 'autoUpdate', 'noticeAccepted']) if (k in patch) clean[k] = !!patch[k];
     if ('streamLimitMiB' in patch) clean.streamLimitMiB = Math.min(100, Math.max(0.25, Number(patch.streamLimitMiB) || 1));
     settings.set(clean);
     if (clean.downloads === false && engine && engine.child) await engine.stop();
@@ -393,8 +410,17 @@ const calls = {
     push();
     if (keyboard) setTimeout(() => system.steamKeyboard({ width: 1, height: 1 }), 600); // once the game has the screen again
   },
-  'remove-preview': ({ gameId }) => need().request('game-removal-preview', str(gameId, ID)),
-  remove: ({ gameId, review }) => need().request('delete-game-files', str(gameId, ID), str(review, /^[0-9:-]{1,200}$/)),
+  'remove-preview': async ({ gameId }) => {
+    const e = need(), game = onDevice(str(gameId, ID));
+    if (!isStaged(game)) return e.request('game-removal-preview', gameId);
+    await stagedFolder(game, libraryRows());
+    return { deleteReview: '0', staged: true };
+  },
+  remove: ({ gameId, review }) => {
+    const e = need(), game = onDevice(str(gameId, ID));
+    if (isStaged(game)) return removeStaged((...args) => e.request(...args), game, libraryRows());
+    return e.request('delete-game-files', gameId, str(review, /^[0-9:-]{1,200}$/));
+  },
 
   'library-add': async ({ dir }) => {
     drives = await system.removableDrives();
@@ -405,6 +431,23 @@ const calls = {
   },
   'library-default': ({ id }) => need().request('set-default-game-library', str(id, /^[a-z0-9-]{1,80}$/)),
   'engine-restart': async () => { if (engine && engine.child) await engine.stop(); engine = null; await startEngine(); },
+  'update-check': () => updater.check({ asked: true }),
+  'update-install': () => updater.install(),
+  // bin/passdeck puts the new version in place and starts it.
+  'update-restart': () => {
+    if (playing || streaming) throw new Error('Leave your game first, then restart PassDeck.');
+    updater.restart();
+    app.quit();
+  },
+  // The first page is on screen. Until this is said, bin/passdeck would go back to the version before an update.
+  shown: async () => {
+    const version = await updater.confirm(), { skipped } = updater;
+    if (version) notice(`PassDeck was updated to ${version}.`, 'good');
+    else if (skipped && settings.get('skipped') !== skipped) {
+      settings.set({ skipped });
+      notice(`PassDeck ${skipped} did not start on this device, so you are back on ${updater.current}. Nothing else changed.`, 'bad');
+    }
+  },
   keyboard: (rect) => system.steamKeyboard(rect || {}),
   quit: () => app.quit(),
 };
@@ -474,6 +517,7 @@ app.whenReady().then(async () => {
   reader.start();
   steam.refresh().then(() => { push(); return steam.repair(); }).catch((error) => console.error('[pictures]', error.message));
   startEngine();
+  updater.start();
   setInterval(push, 15000).unref();
 });
 app.on('window-all-closed', () => app.quit());
@@ -481,6 +525,7 @@ app.on('before-quit', (event) => {
   pads.stop();
   reader.stop();
   followSignIn(false);
+  updater.close();
   if (quitting || !engine || !engine.child) return;
   event.preventDefault();
   quitting = true;

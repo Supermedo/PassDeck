@@ -18,8 +18,14 @@ const state = {
     { id: 'default', name: 'Built-in library', path: '/home/deck/.local/share/nexus/profile/Games', available: true, availableBytes: 9 * GB, default: true },
     { id: 'sd-1', name: 'SD card', path: '/run/media/deck/SD/Games', available: true, availableBytes: 400 * GB, default: false }] },
 };
+if (process.env.FAKE_GAMES) state.gameLibraries.locations[0].path = process.env.FAKE_GAMES;
 let busy = Number(process.env.FAKE_BUSY || 0);
-for (const id of (process.env.FAKE_INSTALLED || '').split(',').filter(Boolean)) state.games.push({ id: `game-${id}`, title: 'Fake game', storeId: id, offerProductId: id, installState: 'ready' });
+// Games the engine can download but not start: the row is what src/core_install_state.rs writes for an MSIXVC2 package.
+// With FAKE_STARTS it acts as an engine that can start them too.
+const staged = new Set((process.env.FAKE_STAGED || '').split(',').filter(Boolean));
+const installed = (id, title) => ({ id: `game-${id}`, title, storeId: id, offerProductId: id, path: `${state.gameLibraries.locations[0].path}/game-${id}`, ...(staged.has(id)
+  ? { installFormat: 'MSIXVC2', installState: 'staged', ...(process.env.FAKE_STARTS ? { launchAvailable: true, installMessage: null, executable: 'Emu.exe' } : { launchAvailable: false, installMessage: 'Installed. Playing is not supported for this package yet.' }) } : { installState: 'ready' }) });
+for (const id of (process.env.FAKE_INSTALLED || '').split(',').filter(Boolean)) state.games.push(installed(id, 'Fake game'));
 // What is left of a download after PassDeck was closed: no total, no speed, and it can only be resumed.
 for (const id of (process.env.FAKE_UNFINISHED || '').split(',').filter(Boolean)) state.downloads.push({ id: `dl-${id}`, title: 'Fake game', productId: id, baseProductId: id, kind: 'install', gameId: null, status: 'paused', downloadedBytes: 12 * GB, destination: '/games/fake', recovered: true, canResumeRecovered: true, error: null });
 let runtime = process.env.FAKE_RUNTIME === '0' ? null : '10-1', seq = 0, timer = null, game = null;
@@ -38,7 +44,7 @@ function tick() {
     if (downloadedBytes === totalBytes) Object.assign(d, { phase: 'finalizing', bytesPerSecond: null, etaBytesPerSecond: null, canPause: false, canCancel: false });
   } else if (step === 'finalizing') {
     Object.assign(d, { status: 'completed', phase: 'complete' });
-    state.games.push({ id: `game-${d.productId}`, title: d.title, storeId: d.productId, offerProductId: d.productId, installState: 'ready' });
+    state.games.push(installed(d.productId, d.title));
     send({ kind: 'event', seq: ++seq, target: 'main', name: 'download-completed', data: { title: d.title } });
   }
   snapshot();
@@ -94,7 +100,15 @@ const methods = {
   },
   'remove-download': ([id]) => { state.downloads = state.downloads.filter((d) => d !== download(id)); },
   'set-default-game-library': ([id]) => { for (const l of state.gameLibraries.locations) l.default = l.id === id; },
-  'game-removal-preview': () => ({ kind: 'managed', path: '/games/fake', deleteReview: '1:2:3' }),
+  'game-removal-preview': ([id]) => {
+    if (state.games.some((g) => g.id === id && g.installState !== 'ready')) throw new Refused('GAME_REMOVE_UNAVAILABLE', 'Finish the interrupted installation update before reviewing this folder');
+    return { kind: 'managed', path: '/games/fake', deleteReview: '1:2:3' };
+  },
+  'remove-game': ([id, how]) => {
+    if (how !== 'library' || !state.games.some((g) => g.id === id)) throw new Refused('GAME_REMOVE_UNAVAILABLE', 'Game not found in this library');
+    state.games = state.games.filter((g) => g.id !== id);
+    return { id, keptFiles: true };
+  },
   'delete-game-files': ([id]) => { state.games = state.games.filter((g) => g.id !== id); },
   'acknowledge-cloud-warning': ([id, text]) => {
     if (id !== state.gameOperation.id || text !== state.gameOperation.cloudSaveWarning) throw new Refused('BAD_ARGUMENTS', 'Invalid warning acknowledgement.');
@@ -117,6 +131,7 @@ function end(status) {
 
 function launch(id, [gameId, steam, consent]) {
   const fail = (code, message) => send({ kind: 'response', id, ok: false, error: { code, message, retryable: false } });
+  if (state.games.some((g) => g.id === gameId && g.installState === 'staged' && !g.launchAvailable)) return fail('BAD_ARGUMENTS', 'This MSIXVC2 installation cannot be launched yet');
   if (state.gameOperation && state.gameOperation.cloudSaveWarning && !state.cloudSaveWarningAcknowledged) return fail('BAD_ARGUMENTS', 'Review the cloud-save warning before starting another game.');
   if (steam && (Object.keys(steam).sort().join() !== 'environment,overlayFiltered' || !steam.environment.SteamGameId)) return fail('BAD_ARGUMENTS', 'Invalid Steam controller launch context');
   state.gameOperation = { requestId: id, gameId, kind: 'launch', status: 'preparing' };

@@ -32,6 +32,7 @@ function index() {
   App.byId = new Map();
   const put = (source, flags) => {
     const g = { ...source, ids: [...source.ids], pc: source.pc && { ...source.pc }, cloud: source.cloud && { ...source.cloud }, ...flags };
+    if (!g.pc && g.emulated && App.S && App.S.engine && App.S.engine.originals) g.pc = { ...g.emulated };
     for (const id of [g.id, ...g.ids]) App.byId.set(id, g);
     if (g.xboxTitleId && !byTitle.has(g.xboxTitleId)) byTitle.set(g.xboxTitleId, g);
     return g;
@@ -113,7 +114,7 @@ function found() {
 /** kind: 'poster', 'sq' or 'wide'. `sale` shows the price instead of the ways to play. */
 function tile(g, key, kind = 'poster', sale = false) {
   const { installed, download, progress } = routeOf(g);
-  const ready = installed && installed.installState === 'ready';
+  const ready = Route.startable(installed);
   const loading = download && (progress === null ? transfer(download, g).state : `${Math.floor(progress * 100)}%`);
   const badges = [ready && `<i class="own">${icon('check')}</i>`, g.cloud && `<i>${icon('cloud')}</i>`, g.pc && !g.pc.blocked && !ready && `<i>${icon('down')}</i>`];
   const ways = [ready && 'installed', g.cloud && 'cloud', g.pc && (g.pc.blocked ? 'PC version blocked by anti-cheat' : 'download')].filter(Boolean).join(', ');
@@ -308,6 +309,8 @@ const pages = {
     const tips = [
       r.primary === 'buy' && 'You buy on Microsoft’s own page, with your Microsoft account. PassDeck never sees your payment details.',
       g.shop && !g.pc && !g.cloud && 'This game only runs on an Xbox console. You could not play it here.',
+      g.original && !g.pc && !Route.startable(r.installed) && 'This is an original Xbox game. Microsoft’s PC version of it does not start on Linux yet, so PassDeck does not offer the download.',
+      g.original && g.pc && 'This is an original Xbox game. Starting its PC version on Linux is new, so it may not work yet.',
       blocked && !r.installed && 'The PC version’s anti-cheat is listed as blocking Linux, so it probably will not run here. Source: areweanticheatyet.com.',
       g.pc && g.pc.risky && 'The PC version’s anti-cheat has known problems on Linux, so online play may not work. Source: areweanticheatyet.com.',
       g.cloud && g.pc && g.cloud.id !== g.pc.id && 'The cloud and PC versions are separate releases, so your save may not carry over between them.',
@@ -344,7 +347,7 @@ const pages = {
     const main = {
       installed: () => {
         const odd = S.games.filter((x) => !known(x)); // imported, or no longer listed anywhere
-        return S.games.length ? grid(S.games.map(known).filter(Boolean)) + odd.map((x) => `<button class="f item" data-key="g-${esc(x.id)}" data-act="own" data-arg="${esc(x.id)}"><span class="grow">${esc(x.title)}<small>${x.installState === 'ready' ? 'Ready to play' : 'Not finished'}</small></span></button>`).join('')
+        return S.games.length ? grid(S.games.map(known).filter(Boolean)) + odd.map((x) => `<button class="f item" data-key="g-${esc(x.id)}" data-act="own" data-arg="${esc(x.id)}"><span class="grow">${esc(x.title)}<small>${Route.startable(x) ? 'Ready to play' : x.installState === 'staged' ? 'Cannot start on this device yet' : 'Not finished'}</small></span></button>`).join('')
           : empty('No games installed yet', 'Pick a game with the download symbol and choose Install. If it is also a cloud game, you can stream it while it downloads.', S.downloadsEnabled ? find : '');
       },
       owned: () => (owned.length ? grid(owned)
@@ -394,7 +397,23 @@ const pages = {
       ...S.libraries.map(place),
       ...S.drives.filter((d) => !added.has(d.games)).map((d) => item(`drv-${d.dir}`, `Use ${d.name} for games`, `${size(d.free)} free`, 'Add', 'drive', d.dir)),
       e.signedIn ? item('out', 'Sign out of downloads', 'Installed games stay, but may not start until you sign in again', '', 'sign-out') : ''] : [];
+    const u = S.update, late = u.skipped && u.status !== 'ready' ? `Version ${u.skipped} did not start on this device. PassDeck waits for the one after it` : null;
+    const [text, val] = {
+      off: ['This copy was not set up by the installer, so it does not update itself', ''],
+      idle: [late || 'New versions come from GitHub', 'Check now'],
+      checking: ['Looking for a new version', 'Checking'],
+      latest: ['You have the newest version', 'Check again'],
+      available: [`Version ${u.version} is available`, 'Update'],
+      downloading: [`Downloading version ${u.version}`, `${u.percent || 0}%`],
+      preparing: [u.text ? `Version ${u.version}: ${u.text}` : `Getting version ${u.version} ready`, u.percent === null ? 'Almost there' : `${u.percent}%`],
+      ready: [`Version ${u.version} is ready. It starts the next time you open PassDeck`, 'Restart now'],
+      failed: [u.text, 'Try again'],
+    }[u.status];
     return `<div class="sheet"><h1>Settings</h1>
+      <h2>PassDeck</h2>
+      ${item('update', `PassDeck ${u.current}`, text, val, u.status === 'off' ? 'none' : 'update', '', u.status === 'ready')}
+      ${toggle('autoUpdate', 'Automatic updates', 'Downloads new versions of PassDeck by itself, never while you play')}
+      ${u.notes && u.notes.text ? item('news', 'What’s new', `In version ${u.notes.version}`, 'Read', 'news') : ''}
       <h2>Cloud</h2>
       ${item('site', 'Open Xbox Cloud Gaming', 'Xbox’s own site, with everything it can stream', 'Open', 'xbox-site')}
       ${toggle('slowDownloads', 'Slow downloads while streaming', `Holds downloads to ${s.streamLimitMiB} MB/s so the stream stays sharp`)}

@@ -9,11 +9,13 @@ const DEFAULTS = {
   streamLimitMiB: 1,
   microphone: false,        // let cloud games use the mic
   hardwareVideo: true,
+  autoUpdate: true,         // download new versions of PassDeck by itself
   recent: [],               // [{id, at, how}]
   onDevice: [],             // product ids that were installed when last seen
   paused: [],               // downloads the user paused; the others go on at the next start
   heldLimit: null,          // user's own limit, restored after a stream (survives a crash)
   noticeAccepted: false,
+  skipped: null,            // the version we said did not start here
 };
 
 class Settings {

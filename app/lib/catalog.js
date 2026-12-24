@@ -13,10 +13,12 @@ const SIGLS = {
 };
 const BASE = 'https://catalog.gamepass.com';
 const MAX_AGE = 12 * 3600 * 1000;
-const SCHEMA = 9;
+const SCHEMA = 11;
 // Community list of which anti-cheats block Linux (MIT).
 const ANTICHEAT = 'https://raw.githubusercontent.com/AreWeAntiCheatYet/AreWeAntiCheatYet/master/games.json';
 const PRODUCT = /^[A-Z0-9]{12}$/;
+// The package family of every Xbox and Xbox 360 game that Microsoft brought to newer devices.
+const ORIGINAL = /^Xbox360BackwardCompatibil\./;
 
 const DETAILS = 'https://displaycatalog.mp.microsoft.com/v7.0/products';
 const TRAILERS = 'https://cdn.trailers.xboxservices.com/';
@@ -103,6 +105,7 @@ function project(raw) {
     eaPlay: !!raw.isEAPlay,
     addOn: raw.productKind === 'DURABLE',
     pcBytes: raw.pcDownloadSizeInBytes || 0,
+    consoleBytes: raw.consoleDownloadSizeInBytes || 0,
     xboxTitleId: alt.XBOXTITLEID || null,
     price: priceOf(raw.approximatePrices || {}),
     onPc: (raw.availablePlatforms || []).includes('PC'),
@@ -110,9 +113,12 @@ function project(raw) {
   };
 }
 
+/** The PC version of an original Xbox game. Only a special engine can start it, so it is kept apart from `pc`. Its size is unknown. */
+const emulated = (p, onPc) => (onPc && !p.addOn && p.original ? { emulated: { id: p.id, bytes: 0 } } : {});
+
 /** One store product as a game of its own, for games outside Game Pass. */
-function single({ touch, addOn, pcBytes, onPc, streamable, ...rest }) {
-  return { ...rest, ids: [rest.id], pc: onPc && !addOn ? { id: rest.id, bytes: pcBytes } : null, cloud: streamable ? { id: rest.id, touch } : null };
+function single({ touch, addOn, pcBytes, consoleBytes, onPc, streamable, ...rest }) {
+  return { ...rest, ...emulated({ ...rest, addOn }, onPc), ids: [rest.id], pc: onPc && !addOn && !rest.original ? { id: rest.id, bytes: pcBytes } : null, cloud: streamable ? { id: rest.id, touch } : null };
 }
 
 /** Joins the cloud and PC editions of a game into one entry. */
@@ -125,7 +131,7 @@ function merge(products, pcIds, cloudIds) {
   for (const p of products) {
     const key = titleKey(p.title) || p.id;
     const part = {
-      pc: pc.has(p.id) && !p.addOn ? { id: p.id, bytes: p.pcBytes } : null, // an add-on is no game by itself
+      pc: pc.has(p.id) && !p.addOn && !p.original ? { id: p.id, bytes: p.pcBytes } : null, // an add-on is no game by itself
       cloud: cloud.has(p.id) ? { id: p.id, touch: p.touch } : null,
     };
     if (!p.title || !(part.pc || part.cloud)) continue;
@@ -139,8 +145,8 @@ function merge(products, pcIds, cloudIds) {
       if (p.title.length < game.title.length) game.title = p.title; // drops "(PC)", "Console Edition"…
       for (const k of ['poster', 'hero', 'tile', 'publisher', 'released', 'age', 'price']) game[k] ||= p[k];
     } else {
-      const { touch, addOn, pcBytes, onPc, streamable, ...rest } = p;
-      game = { ...rest, ...part, ids: [p.id] };
+      const { touch, addOn, pcBytes, consoleBytes, onPc, streamable, ...rest } = p;
+      game = { ...rest, ...emulated(p, pc.has(p.id)), ...part, ids: [p.id] };
       games.push(game);
     }
     if (p.xboxTitleId) byTitleId.set(p.xboxTitleId, game);
@@ -174,13 +180,18 @@ class Catalog {
   }
 
   async #hydrate(ids, market, language) {
+    const ask = (Products, hydration) => this.#json(`${BASE}/v3/products?market=${market}&language=${language}&hydration=${hydration}`,
+      { method: 'POST', headers: HEADERS, body: JSON.stringify({ Products }) });
     const chunks = [];
     for (let i = 0; i < ids.length; i += 200) chunks.push(ids.slice(i, i + 200));
-    const parts = await Promise.all(chunks.map((Products) => this.#json(
-      `${BASE}/v3/products?market=${market}&language=${language}&hydration=MobileLowAmber0`,
-      { method: 'POST', headers: HEADERS, body: JSON.stringify({ Products }) })));
+    const parts = await Promise.all(chunks.map((Products) => ask(Products, 'MobileLowAmber0')));
     const all = Object.assign({}, ...parts.map((p) => p.Products));
-    return ids.map((id) => all[id]).filter(Boolean).map(project);
+    const list = ids.map((id) => all[id]).filter(Boolean).map(project);
+    // Original Xbox games stand out by a PC download of next to nothing. Only the fuller answer names their package.
+    const tiny = list.filter((p) => p.pcBytes > 0 && p.pcBytes < p.consoleBytes / 100).map((p) => p.id);
+    const more = tiny.length ? ((await ask(tiny, 'PCHome').catch(() => ({}))).Products || {}) : {};
+    for (const p of list) if (more[p.id] && ORIGINAL.test(more[p.id].PackageFamilyName)) p.original = true;
+    return list;
   }
 
   /** Details of any store games, in the order asked for. Add-ons and unknown ones are left out. */
