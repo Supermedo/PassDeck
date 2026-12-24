@@ -99,7 +99,7 @@ function drawChrome() {
 function drawHints() {
   const el = document.activeElement;
   const g = !onModal && el && gameFor(el.dataset.game);
-  const verb = g && { play: 'Play', cloud: 'Play from cloud', install: 'Install', downloads: 'See download', buy: 'See in store' }[routeOf(g).primary];
+  const verb = g && { play: 'Play', cloud: 'Play from cloud', install: 'Install', originals: 'Install', downloads: 'See download', buy: 'See in store' }[routeOf(g).primary];
   const page = here().page;
   if (page === 'start') { $('hints').innerHTML = App.S.closing ? '' : '<span><b class="key">B</b>Cancel</span>'; return; }
   const list = [['A', el && el.tagName === 'INPUT' ? 'Keyboard' : 'Select']];
@@ -264,6 +264,7 @@ function doAction(g, action) {
   if (action === 'cloud') return attempt(() => call('cloud-open', { id: g.cloud.id, title: g.title }));
   if (action === 'play') return play(installed.id, g.id);
   if (action === 'install') return install(g);
+  if (action === 'originals') return addOriginals(g);
   if (action === 'downloads') return show('downloads');
   if (['pause', 'resume', 'cancel'].includes(action)) return downloadAction(routeOf(g).download, action, g.title);
   if (action === 'buy') return attempt(() => call('store-open', { id: g.pc ? g.pc.id : g.id, title: g.title }));
@@ -348,11 +349,25 @@ async function install(g) {
   return draw();
 }
 
+/** Original Xbox games need another engine. With `g`, its install goes on once that is here. */
+function addOriginals(g) {
+  if (App.S.originals.busy) return say('The engine for original Xbox games is on its way.');
+  return choose('Install original Xbox games?', `PassDeck first downloads a changed version of its download engine, ${size(App.S.originals.size)}, from its page on GitHub. It then takes the place of the usual one. Playing these games on Linux is new, and only Morrowind has been tried so far. Saves of installed ones stay on this device. You can turn this off again in Settings.`,
+    [{ id: 'yes', name: 'Download and turn on', first: true }, { id: 'no', name: 'Not now' }], (p) => p === 'yes' && attempt(async () => {
+      const { later } = await call('originals-add');
+      if (later) return say('Original Xbox games can be installed the next time you open PassDeck.', 'good');
+      say('Original Xbox games can be installed now.', 'good');
+      const now = g && gameFor(g.id);
+      if (now && now.pc && !onModal && here().page === 'game' && here().id === g.id) install(now);
+      return undefined;
+    }));
+}
+
 function removeGame(own) {
   return attempt(async () => {
     const p = await call('remove-preview', { gameId: own.id });
     if (!p.deleteReview) return say('PassDeck cannot remove this one, because it has add-ons or was imported.', 'bad');
-    return choose(`Uninstall ${own.title}?`, p.staged ? 'This deletes its files. It never ran on this device, so there are no saves here to lose.' : 'This deletes the installed files. Saves that are not in the cloud can be lost.',
+    return choose(`Uninstall ${own.title}?`, p.neverRan ? 'This deletes its files. It never ran on this device, so there are no saves here to lose.' : 'This deletes the installed files. Saves that are not in the cloud can be lost.',
       [{ id: 'no', name: 'Keep it', first: true }, { id: 'yes', name: 'Uninstall', bad: true }],
       (id) => id === 'yes' && attempt(async () => { await call('remove', { gameId: own.id, review: p.deleteReview }); say(`${own.title} was uninstalled.`, 'good'); }));
   });
@@ -432,6 +447,11 @@ const acts = {
     if (['checking', 'downloading', 'preparing'].includes(status)) return say(version ? `PassDeck ${version} is on its way.` : 'Looking for a new version.');
     return attempt(async () => { await call('update-check'); if (App.S.update.status === 'latest') say(`PassDeck ${App.S.update.current} is the newest version.`, 'good'); });
   },
+  originals: () => (App.S.originals.on && !App.S.originals.busy
+    ? choose('Turn off original Xbox games?', 'PassDeck goes back to its usual download engine. Original Xbox games you installed stay on this device, but do not start until you turn this on again.',
+      [{ id: 'no', name: 'Leave it on', first: true }, { id: 'yes', name: 'Turn off', bad: true }],
+      (p) => p === 'yes' && attempt(async () => { await call('originals-remove'); say('Original Xbox games are turned off.', 'good'); }))
+    : addOriginals()),
   news: () => choose(`New in PassDeck ${App.S.update.notes.version}`, App.S.update.notes.text, [{ id: 'ok', name: 'Close', first: true }], () => {}),
   quit: () => call('quit'),
 };
@@ -598,6 +618,7 @@ window.passdeck.onState((state) => {
   App.S = state;
   if (before && before.start && !state.start && here().page === 'start') { stack = [{ page: 'home' }, { page: 'game', id: before.start.id }]; loadDetails(before.start.id); }
   const { signedIn, backend } = state.engine;
+  if (before && before.engine.originals !== state.engine.originals) index(); // decides which games can be installed
   if (signedIn && backend === 'ready' && account !== state.engine.account) { account = state.engine.account; loadOwned(true); }
   if (before && before.update.status !== 'ready' && state.update.status === 'ready') say(`PassDeck ${state.update.version} is ready. It starts the next time you open PassDeck, or now with the Update button at the top.`, 'good');
   paint();

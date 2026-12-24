@@ -1,0 +1,751 @@
+From 7d309d465bf9fdf58efbebc9ee748d7e76a798f6 Mon Sep 17 00:00:00 2001
+From: PassDeck <passdeck@localhost>
+Date: Wed, 23 Dec 2026 23:09:37 +0100
+Subject: [PATCH 1/2] Start completed MSIXVC2 stages with the account's own
+ license
+
+---
+ crates/msixvc/src/msixvc2/file_payload.rs     |  34 ++++-
+ .../msixvc/src/msixvc2/file_payload/tests.rs  |  53 +++++++
+ crates/msixvc/src/msixvc2/stage.rs            |   2 +
+ crates/msixvc/src/msixvc2/stage/stored.rs     | 140 ++++++++++++++++++
+ .../msixvc/src/msixvc2/stage/stored/tests.rs  |  66 +++++++++
+ crates/msixvc/src/msixvc2/stage/tests.rs      |   4 +-
+ crates/xodus-cli/src/commands/run.rs          |  87 ++++++++++-
+ crates/xodus-cli/src/installation_state.rs    |  14 ++
+ crates/xodus-cli/src/main.rs                  |  12 ++
+ crates/xodus-cli/src/msixvc2_install.rs       |  77 ++++++++--
+ 10 files changed, 472 insertions(+), 17 deletions(-)
+ create mode 100644 crates/msixvc/src/msixvc2/stage/stored.rs
+ create mode 100644 crates/msixvc/src/msixvc2/stage/stored/tests.rs
+
+diff --git a/crates/msixvc/src/msixvc2/file_payload.rs b/crates/msixvc/src/msixvc2/file_payload.rs
+index cb80384..0dd32cb 100644
+--- a/crates/msixvc/src/msixvc2/file_payload.rs
++++ b/crates/msixvc/src/msixvc2/file_payload.rs
+@@ -195,7 +195,12 @@ pub struct PayloadFile<'a> {
+     wire: &'a WireFile,
+ }
+ 
+-impl PayloadFile<'_> {
++impl<'a> PayloadFile<'a> {
++    #[cfg(all(test, feature = "msixvc2-stage"))]
++    pub(super) fn bound(name: FileName, wire: &'a tests::Wire) -> Self {
++        Self { name, wire: &wire.0 }
++    }
++
+     pub fn name(&self) -> &FileName {
+         &self.name
+     }
+@@ -265,6 +270,31 @@ impl PayloadFile<'_> {
+         if self.wire.protected {
+             return Err(PayloadError::Protected);
+         }
++        self.decode(index, bytes, lookup)
++    }
++
++    /// Open one segment of a read-protected program file to start a game with
++    /// the account's own content license. The result must stay out of storage.
++    #[cfg(feature = "msixvc2-stage")]
++    pub(super) fn decode_protected<'key>(
++        &self,
++        index: usize,
++        bytes: &[u8],
++        lookup: impl FnOnce(&[u8; 32]) -> Option<&'key [u8; 32]>,
++    ) -> Result<Zeroizing<Vec<u8>>> {
++        if !self.wire.protected {
++            return Err(PayloadError::Metadata);
++        }
++        self.decode(index, bytes, lookup)
++    }
++
++    /// Both signed hashes of the segment are checked before it is returned.
++    fn decode<'key>(
++        &self,
++        index: usize,
++        bytes: &[u8],
++        lookup: impl FnOnce(&[u8; 32]) -> Option<&'key [u8; 32]>,
++    ) -> Result<Zeroizing<Vec<u8>>> {
+         let segment = self
+             .wire
+             .segments
+@@ -390,4 +420,4 @@ fn checked_ranges<'a>(
+ }
+ 
+ #[cfg(test)]
+-mod tests;
++pub(super) mod tests;
+diff --git a/crates/msixvc/src/msixvc2/file_payload/tests.rs b/crates/msixvc/src/msixvc2/file_payload/tests.rs
+index c6e8958..16321e8 100644
+--- a/crates/msixvc/src/msixvc2/file_payload/tests.rs
++++ b/crates/msixvc/src/msixvc2/file_payload/tests.rs
+@@ -6,6 +6,59 @@ use crate::msixvc2::{
+     segment::Compression,
+ };
+ 
++/// Keeps the wire record private to its module while other tests hold one.
++pub(crate) struct Wire(pub(super) WireFile);
++
++/// A small file split into encrypted segments under a synthetic transport key.
++#[cfg(feature = "msixvc2-stage")]
++pub(crate) fn program(parts: &[&[u8]], protected: bool) -> (Wire, FileName, Vec<u8>) {
++    use aes::Aes256;
++    use cbc::cipher::{BlockModeEncrypt, KeyIvInit, block_padding::NoPadding};
++    let sha = |bytes: &[u8]| <[u8; 48]>::from(Sha384::digest(bytes));
++    let (mut segments, mut stored) = (Vec::new(), Vec::new());
++    for part in parts {
++        let hash = sha(part);
++        let mut bytes = part.to_vec();
++        bytes.resize(part.len().next_multiple_of(16), 0);
++        let length = bytes.len();
++        cbc::Encryptor::<Aes256>::new_from_slices(&[2; 32], &hash[..16])
++            .unwrap()
++            .encrypt_padded::<NoPadding>(&mut bytes, length)
++            .unwrap();
++        segments.push(PayloadSegment {
++            range: BoxRange { path: Arc::from("box"), offset: stored.len() as u64, len: length as u32 },
++            payload: PayloadMetadata {
++                compression: Compression::None,
++                stored_len: length as u32,
++                compressed_len: part.len() as u32,
++                logical_len: part.len() as u32,
++                stored_sha384: sha(&bytes),
++                logical_sha384: hash,
++            },
++            key: SegmentKey::Inline(Zeroizing::new([2; 32])),
++            secondary: false,
++        });
++        stored.extend(bytes);
++    }
++    let whole = parts.concat();
++    let name = FileName {
++        path: "Emu.exe".into(),
++        chunk_id: 1,
++        file_id: 1,
++        logical_len: whole.len() as u64,
++        read_protected: protected,
++    };
++    let wire = WireFile {
++        chunk_id: 1,
++        file_id: 1,
++        logical_len: whole.len() as u64,
++        logical_hash: sha(&whole),
++        protected,
++        segments,
++    };
++    (Wire(wire), name, stored)
++}
++
+ fn file(offset: u64, secondary: bool, protected: bool, digest: u8) -> WireFile {
+     WireFile {
+         chunk_id: 1,
+diff --git a/crates/msixvc/src/msixvc2/stage.rs b/crates/msixvc/src/msixvc2/stage.rs
+index b24936f..6754081 100644
+--- a/crates/msixvc/src/msixvc2/stage.rs
++++ b/crates/msixvc/src/msixvc2/stage.rs
+@@ -20,7 +20,9 @@ use super::names::NameRange;
+ use super::opc::{self, RevocationLists};
+ 
+ mod dir;
++mod stored;
+ use dir::StageDir;
++pub use stored::{StoredStage, is_complete};
+ 
+ pub use super::STAGE_METADATA;
+ const BARRIER: &str = ".nexus-update-incomplete-v1";
+diff --git a/crates/msixvc/src/msixvc2/stage/stored.rs b/crates/msixvc/src/msixvc2/stage/stored.rs
+new file mode 100644
+index 0000000..d8388b7
+--- /dev/null
++++ b/crates/msixvc/src/msixvc2/stage/stored.rs
+@@ -0,0 +1,140 @@
++//! Reopen a completed stage to start its game.
++//!
++//! The signed descriptor is verified again, and every program file is checked
++//! against it. Opened program files are handed to the caller's writer only.
++use std::{io::Read, path::{Path, PathBuf}};
++
++use super::*;
++
++const MAX_NAME_TABLE: u64 = 64 * 1024 * 1024;
++
++/// Whether `root` holds a stage whose files were all verified and written.
++pub fn is_complete(root: &Path) -> bool {
++    std::fs::symlink_metadata(root.join(COMPLETED)).is_ok_and(|info| info.is_file())
++}
++
++/// A verified stage on disk, with its still encrypted file names.
++pub struct StoredStage {
++    root: PathBuf,
++    prepared: PreparedStage,
++    names: Vec<Vec<u8>>,
++}
++
++impl StoredStage {
++    pub fn open(root: &Path, revocation: RevocationLists<'_>) -> Result<Self> {
++        let receipt = read(&root.join(RECEIPT), MAX_RECEIPT_BYTES as u64)?;
++        let marker = read(&root.join(COMPLETED), 64)?;
++        if marker != hex(&Sha256::digest(&receipt)).as_bytes() {
++            return Err(damaged("the receipt does not match its completion marker"));
++        }
++        let receipt: Value =
++            serde_json::from_slice(&receipt).map_err(|_| damaged("the receipt is not readable"))?;
++        let descriptor = read(&root.join(DESCRIPTOR), MAX_DESCRIPTOR_BYTES)?;
++        if receipt["format"] != "MSIXVC2"
++            || receipt["descriptorSha256"].as_str() != Some(&hex(&Sha256::digest(&descriptor)))
++        {
++            return Err(damaged("the receipt does not match its package"));
++        }
++        let store_id = receipt["storeId"].as_str().ok_or_else(|| damaged("no Store identity"))?;
++        let content_id = receipt["contentId"]
++            .as_str()
++            .and_then(|id| Uuid::parse_str(id).ok())
++            .ok_or_else(|| damaged("no content identity"))?;
++        let prepared = PreparedStage::prepare(&descriptor, revocation, store_id, content_id)?;
++        let names = (0..prepared.name_ranges().len())
++            .map(|index| read(&root.join(format!("{STAGE_METADATA}/names/{index}.boxdata")), MAX_NAME_TABLE))
++            .collect::<Result<_>>()?;
++        Ok(Self { root: root.into(), prepared, names })
++    }
++
++    pub fn content_id(&self) -> Uuid {
++        self.prepared.content_id
++    }
++
++    pub fn required_keys(&self) -> impl Iterator<Item = &[u8; 32]> {
++        self.prepared.required_keys()
++    }
++
++    /// Open every protected program file into the file `create` returns for its
++    /// package path. Nothing is written into the stage.
++    pub fn program_files<'key>(
++        &self,
++        mut keys: impl FnMut(&[u8; 32]) -> Option<&'key [u8; 32]>,
++        mut create: impl FnMut(&str) -> io::Result<File>,
++    ) -> Result<Vec<(String, File)>> {
++        let names: Vec<&[u8]> = self.names.iter().map(Vec::as_slice).collect();
++        let mut opened = Vec::new();
++        for file in self.prepared.plan.bind_names(&names, &mut keys)? {
++            let name = file.name();
++            if !name.read_protected {
++                continue;
++            }
++            let stored = self.root.join(format!(
++                "{STAGE_METADATA}/protected/{}-{}.boxdata",
++                name.chunk_id, name.file_id
++            ));
++            let mut input = open(&stored)?;
++            let mut output = create(&name.path).map_err(StageError::Storage)?;
++            decode_program(&file, &mut input, &mut output, &mut keys)?;
++            opened.push((name.path.clone(), output));
++        }
++        Ok(opened)
++    }
++}
++
++/// Decode ordered stored segments, then check the size and hash of the whole file.
++fn decode_program<'key>(
++    file: &PayloadFile<'_>,
++    input: &mut impl Read,
++    output: &mut File,
++    keys: &mut impl FnMut(&[u8; 32]) -> Option<&'key [u8; 32]>,
++) -> Result<()> {
++    let (mut hash, mut length, mut stored) = (Sha384::new(), 0u64, Vec::new());
++    for (index, range) in file.ranges().enumerate() {
++        stored.resize(range.byte_len() as usize, 0);
++        input.read_exact(&mut stored).map_err(StageError::Storage)?;
++        let content = file.decode_protected(index, &stored, &mut *keys)?;
++        append(output, &mut hash, &mut length, &content)?;
++    }
++    if input.read(&mut [0; 1]).map_err(StageError::Storage)? != 0
++        || length != file.name().logical_len
++        || <[u8; 48]>::from(hash.finalize()) != *file.logical_sha384()
++    {
++        return Err(PayloadError::Payload.into());
++    }
++    Ok(())
++}
++
++fn damaged(what: &'static str) -> StageError {
++    StageError::Storage(io::Error::new(io::ErrorKind::InvalidData, what))
++}
++
++fn open(path: &Path) -> Result<File> {
++    let file = rustix::fs::open(
++        path,
++        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
++        rustix::fs::Mode::empty(),
++    )
++    .map(File::from)
++    .map_err(|error| StageError::Storage(error.into()))?;
++    match file.metadata() {
++        Ok(info) if info.is_file() => Ok(file),
++        Ok(_) => Err(damaged("a stage file is not a regular file")),
++        Err(error) => Err(StageError::Storage(error)),
++    }
++}
++
++fn read(path: &Path, limit: u64) -> Result<Vec<u8>> {
++    let mut bytes = Vec::new();
++    open(path)?
++        .take(limit + 1)
++        .read_to_end(&mut bytes)
++        .map_err(StageError::Storage)?;
++    if bytes.len() as u64 > limit {
++        return Err(StageError::Size);
++    }
++    Ok(bytes)
++}
++
++#[cfg(test)]
++mod tests;
+diff --git a/crates/msixvc/src/msixvc2/stage/stored/tests.rs b/crates/msixvc/src/msixvc2/stage/stored/tests.rs
+new file mode 100644
+index 0000000..947e2ba
+--- /dev/null
++++ b/crates/msixvc/src/msixvc2/stage/stored/tests.rs
+@@ -0,0 +1,66 @@
++use std::io::{Cursor, Seek, SeekFrom};
++
++use super::*;
++use crate::msixvc2::file_payload::tests::program;
++use crate::msixvc2::stage::tests::Scratch;
++
++const NO_KEY: fn(&[u8; 32]) -> Option<&'static [u8; 32]> = |_| None;
++
++fn output() -> File {
++    let fd = rustix::fs::memfd_create("stored-stage-test", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
++    File::from(fd)
++}
++
++#[test]
++fn a_program_file_is_joined_from_its_segments_and_checked() {
++    let parts: [&[u8]; 2] = [b"MZ first part of a program", b"and the second part"];
++    let (wire, name, stored) = program(&parts, true);
++    let file = PayloadFile::bound(name, &wire);
++    let mut out = output();
++    decode_program(&file, &mut Cursor::new(&stored), &mut out, &mut NO_KEY.clone()).unwrap();
++    let mut read = Vec::new();
++    out.seek(SeekFrom::Start(0)).unwrap();
++    out.read_to_end(&mut read).unwrap();
++    assert_eq!(read, parts.concat());
++
++    // The installer's own decoder still refuses the same file.
++    assert!(matches!(file.decode_ordinary(0, &stored, NO_KEY), Err(PayloadError::Protected)));
++}
++
++#[test]
++fn a_changed_shortened_or_longer_program_file_is_refused() {
++    let (wire, name, stored) = program(&[b"MZ program"], true);
++    let file = PayloadFile::bound(name, &wire);
++    let check = |bytes: &[u8]| {
++        decode_program(&file, &mut Cursor::new(bytes), &mut output(), &mut NO_KEY.clone())
++    };
++    assert!(check(&stored).is_ok());
++    let mut changed = stored.clone();
++    changed[3] ^= 1;
++    assert!(check(&changed).is_err());
++    assert!(check(&stored[..stored.len() - 1]).is_err());
++    assert!(check(&[stored.as_slice(), &[0]].concat()).is_err());
++}
++
++#[test]
++fn an_ordinary_file_is_not_opened_as_a_program() {
++    let (wire, name, stored) = program(&[b"plain data"], false);
++    let file = PayloadFile::bound(name, &wire);
++    assert!(decode_program(&file, &mut Cursor::new(&stored), &mut output(), &mut NO_KEY.clone()).is_err());
++}
++
++#[test]
++fn only_a_stage_with_its_marker_and_matching_receipt_is_opened() {
++    let scratch = Scratch::new();
++    let root = scratch.0.as_path();
++    let revocation = || RevocationLists { root: &[], intermediate: &[] };
++    assert!(!is_complete(root));
++    std::fs::create_dir(root.join(STAGE_METADATA)).unwrap();
++    std::fs::write(root.join(RECEIPT), b"{}").unwrap();
++    std::fs::write(root.join(COMPLETED), "0".repeat(64)).unwrap();
++    assert!(is_complete(root));
++    assert!(StoredStage::open(root, revocation()).is_err());
++    std::fs::write(root.join(COMPLETED), hex(&Sha256::digest(b"{}"))).unwrap();
++    std::fs::write(root.join(DESCRIPTOR), b"not a package").unwrap();
++    assert!(StoredStage::open(root, revocation()).is_err());
++}
+diff --git a/crates/msixvc/src/msixvc2/stage/tests.rs b/crates/msixvc/src/msixvc2/stage/tests.rs
+index 9fb0138..5a22e19 100644
+--- a/crates/msixvc/src/msixvc2/stage/tests.rs
++++ b/crates/msixvc/src/msixvc2/stage/tests.rs
+@@ -2,9 +2,9 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
+ 
+ use super::*;
+ 
+-struct Scratch(std::path::PathBuf);
++pub(super) struct Scratch(pub(super) std::path::PathBuf);
+ impl Scratch {
+-    fn new() -> Self {
++    pub(super) fn new() -> Self {
+         let nonce = std::time::SystemTime::now()
+             .duration_since(std::time::UNIX_EPOCH)
+             .unwrap()
+diff --git a/crates/xodus-cli/src/commands/run.rs b/crates/xodus-cli/src/commands/run.rs
+index 2056c13..83c3d75 100644
+--- a/crates/xodus-cli/src/commands/run.rs
++++ b/crates/xodus-cli/src/commands/run.rs
+@@ -875,6 +875,10 @@ pub async fn run(
+     let mut lfiles: HashMap<String, SegmentFile> = HashMap::new();
+ 
+     let out: &Path = Path::new(&source);
++    #[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]
++    if msixvc::msixvc2::stage::is_complete(out) {
++        return run_stage(client, tokens, out, wine, exe, materialize_exe, materialize_chain, license_cache, offline, provider).await;
++    }
+     let _installation_guard = match crate::installation_state::launch_guard(out) {
+         Ok(guard) => guard,
+         Err(error) => { eprintln!("Cannot launch this game: {error}"); return ExitCode::FAILURE; }
+@@ -994,6 +998,87 @@ pub async fn run(
+             return ExitCode::FAILURE;
+         }
+     }
++    let start = Start { client, tokens, out_absolute, wine, exe, materialize_exe, materialize_chain, offline, provider };
++    start_images(start, opened_images, cleanup, |view, entry| {
++        #[cfg(target_os = "linux")]
++        return super::wingdk_chunks::prepare(&std::fs::canonicalize(out)?, view, entry, &lfiles, &xvd, *full_key);
++        #[cfg(not(target_os = "linux"))]
++        { let _ = (view, entry); Ok(None) }
++    }).await
++}
++
++/// Start the game of a completed MSIXVC2 stage. Its program files are absent
++/// from the folder, so all of them come from memory and the temporary view.
++#[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]
++#[allow(clippy::too_many_arguments)]
++async fn run_stage(
++    client: &reqwest::Client,
++    tokens: &TokenManager,
++    out: &Path,
++    wine: String,
++    exe: Option<String>,
++    materialize_exe: bool,
++    materialize_chain: bool,
++    license_cache: Option<String>,
++    offline: bool,
++    provider: Option<&crate::provider::CapturedProvider>,
++) -> ExitCode {
++    if offline {
++        eprintln!("Cannot start this game offline: this package format needs Microsoft at every start.");
++        return ExitCode::FAILURE;
++    }
++    if !materialize_chain {
++        eprintln!("Cannot start this game: this package format needs --materialize-chain.");
++        return ExitCode::FAILURE;
++    }
++    let prepared = (|| Ok::<_, std::io::Error>((crate::installation_state::stage_guard(out)?, std::fs::canonicalize(out)?)))();
++    let (_guard, out_absolute) = match prepared {
++        Ok(prepared) => prepared,
++        Err(error) => { eprintln!("Cannot launch this game: {error}"); return ExitCode::FAILURE; }
++    };
++    let license_cache = license_cache.map(PathBuf::from);
++    let opened = crate::msixvc2_install::program_files(out, client, tokens, license_cache.as_deref(), |name| {
++        // Only programs are placed in the temporary view. A protected library
++        // would silently be missing there, so say which one it is.
++        if !name.to_ascii_lowercase().ends_with(".exe") {
++            return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, format!("protected file {name:?} is not a program")));
++        }
++        make_temp_file("")
++    }).await;
++    let images = opened.and_then(|files| files.into_iter().map(|(name, file)| {
++        let name = name.replace('/', "\\");
++        let file = inherit_launch_image(file, &name).map_err(|error| error.to_string())?;
++        Ok((name, file))
++    }).collect::<Result<Vec<_>, String>>());
++    let images = match images {
++        Ok(images) => images,
++        Err(error) => { eprintln!("failed to prepare launch: {error}"); return ExitCode::FAILURE; }
++    };
++    eprintln!("opened {} program files of this package in memory", images.len());
++    let start = Start { client, tokens, out_absolute, wine, exe, materialize_exe, materialize_chain, offline, provider };
++    start_images(start, images, async || {}, |_, _| Ok(None)).await
++}
++
++struct Start<'a> {
++    client: &'a reqwest::Client,
++    tokens: &'a TokenManager,
++    out_absolute: PathBuf,
++    wine: String,
++    exe: Option<String>,
++    materialize_exe: bool,
++    materialize_chain: bool,
++    offline: bool,
++    provider: Option<&'a crate::provider::CapturedProvider>,
++}
++
++/// Start Wine on already opened program files, whatever package they came from.
++async fn start_images(
++    start: Start<'_>,
++    opened_images: Vec<(String, std::fs::File)>,
++    cleanup: impl AsyncFnOnce(),
++    chunk_layout: impl FnOnce(&Path, &str) -> std::io::Result<Option<String>>,
++) -> ExitCode {
++    let Start { client, tokens, out_absolute, wine, exe, materialize_exe, materialize_chain, offline, provider } = start;
+     let fds: Vec<_> = opened_images.iter().map(|(name, file)| (name, file.as_raw_fd())).collect();
+ 
+     let (entry_name, entry_fd) = match select_launch_entry(&fds, exe.as_deref()) {
+@@ -1090,7 +1175,7 @@ pub async fn run(
+         use super::wingdk_chunks;
+         command.env_remove(wingdk_chunks::LAYOUT_ENV);
+         if materialize_chain && let Some(view) = &launch_mirror {
+-            match wingdk_chunks::prepare(&out_absolute, view.path(), entry_suffix, &lfiles, &xvd, *full_key) {
++            match chunk_layout(view.path(), entry_suffix) {
+                 Ok(Some(layout)) => { command.env(wingdk_chunks::LAYOUT_ENV, layout); }
+                 Ok(None) => (),
+                 Err(error) => tracing::debug!(kind = ?error.kind(), "optional WinGDK chunk projection skipped"),
+diff --git a/crates/xodus-cli/src/installation_state.rs b/crates/xodus-cli/src/installation_state.rs
+index 2fda153..aa8030d 100644
+--- a/crates/xodus-cli/src/installation_state.rs
++++ b/crates/xodus-cli/src/installation_state.rs
+@@ -74,6 +74,20 @@ fn launch_guard_with(root: &Path, shared_lock: impl FnOnce(&File) -> io::Result<
+     Ok(file)
+ }
+ 
++/// Hold a completed MSIXVC2 stage while its game runs. Its own marker carries
++/// the lock, so nothing is added to the verified folder.
++#[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]
++pub(crate) fn stage_guard(root: &Path) -> io::Result<File> {
++    let marker = root.join(msixvc::msixvc2::STAGE_METADATA).join("completed-v1");
++    let file = no_follow(OpenOptions::new().read(true)).open(marker)?;
++    if !file.metadata()?.is_file() { return Err(io::Error::other("invalid installation marker")); }
++    fs2::FileExt::try_lock_shared(&file)
++        .map_err(|_| io::Error::other("Finish this game's installation before playing it."))?;
++    let flags = rustix::io::fcntl_getfd(&file)?;
++    rustix::io::fcntl_setfd(&file, flags - rustix::io::FdFlags::CLOEXEC)?;
++    Ok(file)
++}
++
+ /// Sync this barrier before the first in-place file replacement. Do not remove
+ /// it on error/cancel/process death, even if the queue entry is later deleted.
+ pub(crate) fn begin(root: &Path) -> io::Result<()> {
+diff --git a/crates/xodus-cli/src/main.rs b/crates/xodus-cli/src/main.rs
+index a6fb9b4..e79fbe1 100644
+--- a/crates/xodus-cli/src/main.rs
++++ b/crates/xodus-cli/src/main.rs
+@@ -293,6 +293,17 @@ enum SubCommand {
+     },
+ }
+ 
++/// Only starting the game accepts a completed MSIXVC2 stage. Updating or
++/// extracting it stays refused.
++fn starts_msixvc2(command: Option<&SubCommand>) -> bool {
++    #[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]
++    if let Some(SubCommand::Run { source, .. }) = command {
++        return msixvc::msixvc2::stage::is_complete(std::path::Path::new(source));
++    }
++    let _ = command;
++    false
++}
++
+ #[derive(Subcommand)]
+ enum ClepAction {
+     #[command(
+@@ -454,6 +465,7 @@ async fn run_main() -> ExitCode {
+     if let Some(SubCommand::Run { source: target, .. }
+         | SubCommand::Extract { destination: target, .. }
+         | SubCommand::Streaming { destination: target, .. }) = &args.command
++        && !starts_msixvc2(args.command.as_ref())
+         && let Err(error) = installation_state::require_legacy_layout(std::path::Path::new(target))
+     {
+         eprintln!("{error}");
+diff --git a/crates/xodus-cli/src/msixvc2_install.rs b/crates/xodus-cli/src/msixvc2_install.rs
+index 5defbd3..e6fe130 100644
+--- a/crates/xodus-cli/src/msixvc2_install.rs
++++ b/crates/xodus-cli/src/msixvc2_install.rs
+@@ -11,7 +11,7 @@ use std::{
+ use msixvc::msixvc2::{
+     MAX_DESCRIPTOR_BYTES,
+     opc::RevocationLists,
+-    stage::{PreparedStage, StageResult},
++    stage::{PreparedStage, StageResult, StoredStage},
+ };
+ use rustix::fs::{self, AtFlags, Mode, OFlags, ResolveFlags};
+ use uuid::Uuid;
+@@ -207,17 +207,7 @@ async fn transfer(
+     )
+     .await
+     .map_err(|_| Failure::License)?;
+-    let mut keys = BTreeMap::new();
+-    for id in prepared.required_keys() {
+-        if let std::collections::btree_map::Entry::Vacant(slot) = keys.entry(*id) {
+-            let key = license
+-                .msixvc2_content_key(id)
+-                .ok_or(Failure::License)?
+-                .unpack(&device)
+-                .map_err(|_| Failure::License)?;
+-            slot.insert(Zeroizing::new(*key));
+-        }
+-    }
++    let keys = licensed_keys(prepared.required_keys(), &device, &license)?;
+     drop(license);
+     let lookup = |id: &[u8; 32]| keys.get(id).map(|key| &**key);
+     let cdn = cdn::client().map_err(|_| Failure::Download)?;
+@@ -257,6 +247,69 @@ async fn transfer(
+     .map_err(|_| Failure::Stage)
+ }
+ 
++type Keys = BTreeMap<[u8; 32], Zeroizing<[u8; 32]>>;
++
++/// The content keys this account's license holds for exactly these identifiers.
++fn licensed_keys<'a>(
++    required: impl Iterator<Item = &'a [u8; 32]>,
++    device: &xodus::licensing::splicense::DeviceKey,
++    license: &xodus::licensing::splicense::SPLicense,
++) -> Result<Keys, Failure> {
++    let mut keys = Keys::new();
++    for id in required {
++        if let std::collections::btree_map::Entry::Vacant(slot) = keys.entry(*id) {
++            let key = license
++                .msixvc2_content_key(id)
++                .ok_or(Failure::License)?
++                .unpack(device)
++                .map_err(|_| Failure::License)?;
++            slot.insert(Zeroizing::new(*key));
++        }
++    }
++    Ok(keys)
++}
++
++/// Open the program files of a completed stage for one start of the game. They
++/// exist only in the files `create` returns, and only with a license Microsoft
++/// issues to the signed-in account now.
++pub(crate) async fn program_files(
++    root: &Path,
++    client: &reqwest::Client,
++    tokens: &TokenManager,
++    license_cache: Option<&Path>,
++    create: impl FnMut(&str) -> io::Result<File>,
++) -> Result<Vec<(String, File)>, String> {
++    let (root_crl, intermediate) = crl::fetch()
++        .await
++        .map_err(|_| Failure::RevocationUnavailable.message().to_owned())?;
++    let stage = StoredStage::open(
++        root,
++        RevocationLists { root: &root_crl, intermediate: &intermediate },
++    )
++    .map_err(|error| describe(&error))?;
++    let (device, license) = crate::license::get_license(
++        client,
++        tokens,
++        stage.content_id().to_string(),
++        "neutral".into(),
++        license_cache,
++        false,
++    )
++    .await?;
++    let keys = licensed_keys(stage.required_keys(), &device, &license)
++        .map_err(|failure| failure.message().to_owned())?;
++    stage
++        .program_files(|id| keys.get(id).map(|key| &**key), create)
++        .map_err(|error| describe(&error))
++}
++
++fn describe(error: &dyn std::error::Error) -> String {
++    match error.source() {
++        Some(source) => format!("{error}: {source}"),
++        None => error.to_string(),
++    }
++}
++
+ /// The Store streaming caller must have selected a base game and be running
+ /// in the launcher's pinned private reservation (not a repair destination).
+ pub(crate) async fn stage_store(
+-- 
+2.55.0.windows.3
+
+
+From 470ea52909b42ce23289544184fcefb3878a527c Mon Sep 17 00:00:00 2001
+From: PassDeck <passdeck@localhost>
+Date: Thu, 24 Dec 2026 03:48:54 +0100
+Subject: [PATCH 2/2] Accept package data in storage folders that are not
+ numbers
+
+Some games keep part of their data under /Z/. The signed path was turned away, so they could not be installed.
+---
+ crates/msixvc/src/msixvc2/names.rs          | 2 +-
+ crates/msixvc/src/msixvc2/names.tests.rs    | 4 ++++
+ crates/xodus-cli/src/msixvc2_install/cdn.rs | 7 +++++--
+ 3 files changed, 10 insertions(+), 3 deletions(-)
+
+diff --git a/crates/msixvc/src/msixvc2/names.rs b/crates/msixvc/src/msixvc2/names.rs
+index f431053..72f7434 100644
+--- a/crates/msixvc/src/msixvc2/names.rs
++++ b/crates/msixvc/src/msixvc2/names.rs
+@@ -429,7 +429,7 @@ pub(super) fn valid_box_path(path: &str) -> bool {
+     }
+     !bucket.is_empty()
+         && bucket.len() <= 3
+-        && bucket.bytes().all(|b| b.is_ascii_digit())
++        && bucket.bytes().all(|b| b.is_ascii_alphanumeric()) // numbers, and "Z"
+         && canonical_uuid(package)
+         && box_name.strip_suffix(".box").is_some_and(canonical_uuid)
+ }
+diff --git a/crates/msixvc/src/msixvc2/names.tests.rs b/crates/msixvc/src/msixvc2/names.tests.rs
+index d4e4174..a66c798 100644
+--- a/crates/msixvc/src/msixvc2/names.tests.rs
++++ b/crates/msixvc/src/msixvc2/names.tests.rs
+@@ -51,12 +51,16 @@ fn name_records_bind_to_signed_chunk_order_and_exact_count() {
+ fn name_plan_rejects_noncanonical_transports() {
+     let valid = "/3/68945e01-8f25-494c-b7f2-4c6874d2ec02/d27c8cb5-47cd-4ce3-936e-f5251badf9b9.box";
+     assert!(valid_box_path(valid));
++    assert!(valid_box_path(&valid.replace("/3/", "/Z/")));
+     for invalid in [
+         format!("https://example.invalid{valid}"),
+         format!("/{valid}"),
+         format!("{valid}?v=2"),
+         valid.to_ascii_uppercase(),
+         valid.replace("/3/", "/../"),
++        valid.replace("/3/", "//"),
++        valid.replace("/3/", "/Z%/"),
++        valid.replace("/3/", "/ZZZZ/"),
+     ] {
+         assert!(!valid_box_path(&invalid));
+     }
+diff --git a/crates/xodus-cli/src/msixvc2_install/cdn.rs b/crates/xodus-cli/src/msixvc2_install/cdn.rs
+index ec11f6d..7f00c66 100644
+--- a/crates/xodus-cli/src/msixvc2_install/cdn.rs
++++ b/crates/xodus-cli/src/msixvc2_install/cdn.rs
+@@ -48,7 +48,7 @@ fn canonical_uuid(value: &str) -> bool {
+ }
+ 
+ /// Accept only a strict absolute origin-relative BOX path: `/bucket/package/object.box`
+-/// with one to three ASCII digits, two canonical lowercase UUIDs and nothing
++/// with one to three ASCII digits or letters (`/Z/` exists), two canonical lowercase UUIDs and nothing
+ /// else. No traversal, doubled, empty or trailing component can pass.
+ pub(super) fn checked_path(path: &str) -> io::Result<()> {
+     let [bucket, package, object] = path
+@@ -62,7 +62,7 @@ pub(super) fn checked_path(path: &str) -> io::Result<()> {
+     let stem = object.strip_suffix(".box");
+     if path.starts_with('/')
+         && (1..=3).contains(&bucket.len())
+-        && bucket.bytes().all(|b| b.is_ascii_digit())
++        && bucket.bytes().all(|b| b.is_ascii_alphanumeric())
+         && canonical_uuid(package)
+         && stem.is_some_and(canonical_uuid)
+     {
+@@ -368,6 +368,7 @@ mod tests {
+     #[test]
+     fn strict_paths_only() {
+         assert!(checked_path(BOX).is_ok());
++        assert!(checked_path(&BOX.replacen("/3/", "/Z/", 1)).is_ok());
+         assert!(
+             checked_path(
+                 "/10/68945e01-8f25-494c-b7f2-4c6874d2ec02/d27c8cb5-47cd-4ce3-936e-f5251badf9b9.box"
+@@ -393,6 +394,8 @@ mod tests {
+             &format!("/3/{package}/../{object}"),
+             &format!("/3/{package}//{object}"),
+             &format!("/1234/{package}/{object}"),
++            &format!("/../{package}/{object}"),
++            &format!("/Z?/{package}/{object}"),
+         ] {
+             assert!(checked_path(bad_path).is_err(), "{bad_path:?}");
+         }
+-- 
+2.55.0.windows.3
+

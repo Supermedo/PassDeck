@@ -18,14 +18,16 @@ const { readQualities, readPieces, choose } = require('../app/ui/trailer');
 const { decide, startable, pickLibrary, progressOf, controlsOf } = require('../app/lib/route');
 const { parseBrowsers, parseMounts, steamKeyboard } = require('../app/lib/system');
 const { Settings } = require('../app/lib/settings');
-const { isStaged, removeStaged } = require('../app/lib/staged');
+const { isStaged, removeStaged, keepSavesHere, sweepViews } = require('../app/lib/staged');
 const { Updater, readRelease, newer, plain } = require('../app/lib/update');
+const { Originals, RELEASE } = require('../app/lib/originals');
 // cloud.js only needs Electron once a window exists.
 const load = Module._load;
 Module._load = (name, ...rest) => (name === 'electron' ? {} : load(name, ...rest));
 const { launchUrl, storeUrl, hostAllowed } = require('../app/lib/cloud');
 Module._load = load;
 
+const FILES = 'https://github.com/Supermedo/PassDeck/releases/download/';
 const read = (file) => fs.readFileSync(path.join(__dirname, '..', file), 'utf8');
 const ID = (n) => `9N${String(n).padStart(10, '0')}`;
 const raw = (n, name, extra = {}) => ({ StoreId: ID(n), name, productKind: 'GAME', ...extra });
@@ -48,6 +50,10 @@ const cases = [
   ['downloaded, and this engine can start it', both, { games: [{ storeId: 'B', installState: 'staged', launchAvailable: true }] }, 'play', ['cloud', 'remove']],
   ['original Xbox game', { ids: ['A'], cloud: { id: 'A' }, pc: null, original: true }, {}, 'cloud', []],
   ['original Xbox game, not in the cloud', { ids: ['A'], cloud: null, pc: null, original: true }, {}, 'none', []],
+  ['original Xbox game with a PC version', { ids: ['A'], cloud: { id: 'A' }, pc: null, original: true, emulated: { id: 'A' } }, { originals: { available: true } }, 'cloud', ['originals']],
+  ['the same, not in the cloud', { ids: ['A'], cloud: null, pc: null, original: true, emulated: { id: 'A' } }, { originals: { available: true } }, 'originals', []],
+  ['the same, where PassDeck cannot add the engine', { ids: ['A'], cloud: null, pc: null, original: true, emulated: { id: 'A' } }, { originals: { available: false } }, 'none', []],
+  ['the same, with downloads turned off', { ids: ['A'], cloud: null, pc: null, original: true, emulated: { id: 'A' } }, { originals: { available: true }, downloadsEnabled: false }, 'none', []],
   ['not installed and offline', both, { online: false }, 'none', []],
   ['downloads turned off', both, { downloadsEnabled: false }, 'cloud', []],
   ['anti-cheat blocks the PC version', { ids: ['B'], cloud: null, pc: { id: 'B', blocked: true } }, {}, 'none', ['install']],
@@ -546,6 +552,11 @@ test('engine: one that can start original Xbox games starts them, and PassDeck s
   await e.start();
   const [game] = e.snapshot.games;
   assert.deepEqual([isStaged(game), startable(game)], [true, true]);
+  const asked = [], request = (...args) => { asked.push(args[0]); return e.request(...args); };
+  await keepSavesHere(request, game);
+  const again = (await until(e, (s) => s.games[0].cloudSavesDisabled === true)).games[0];
+  await keepSavesHere(request, again); await keepSavesHere(request, { ...again, installState: 'ready', cloudSavesDisabled: undefined });
+  assert.deepEqual(asked, ['update-game']); // once, and never for another kind of game
   await e.request('launch-game', game.id);
   await until(e, (s) => s.gameOperation && s.gameOperation.status === 'running');
   await e.request('cancel-game');
@@ -589,9 +600,70 @@ test('engine: a missing program is reported, not thrown away', async () => {
   assert.equal(e.status, 'failed');
 });
 
+test('original Xbox games: unpacked programs are deleted, unless their game still runs', { skip: process.platform !== 'linux' }, async (t) => {
+  const games = fs.mkdtempSync(path.join(os.tmpdir(), 'passdeck-games-')), tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'passdeck-tmp-'));
+  const { spawn } = require('node:child_process');
+  t.after(() => { for (const dir of [games, tmp]) fs.rmSync(dir, { recursive: true, force: true }); });
+  const view = (dir, name, lock = true) => { fs.mkdirSync(path.join(dir, name, 'sub'), { recursive: true }); fs.writeFileSync(path.join(dir, name, 'sub/Emu.exe'), 'x'); fs.symlinkSync(path.join(games, 'Morrowind'), path.join(dir, name, 'data')); if (lock) fs.writeFileSync(path.join(dir, `${name}.lock`), ''); };
+  fs.mkdirSync(path.join(games, 'Morrowind')); fs.writeFileSync(path.join(games, 'Morrowind/game.bin'), 'x');
+  view(games, '.xodus-chain-Left1'); view(games, '.xodus-chain-Runs2'); view(games, '.xodus-chain-NoLock3', false); view(games, '.xodus-other-Keep4'); view(tmp, 'xodus-chain-Left5');
+  fs.symlinkSync(path.join(games, 'Morrowind'), path.join(games, '.xodus-chain-Link6')); fs.writeFileSync(path.join(games, '.xodus-chain-Link6.lock'), '');
+  const game = spawn('flock', [path.join(games, '.xodus-chain-Runs2.lock'), 'sh', '-c', 'echo runs; read _'], { stdio: ['pipe', 'pipe', 'inherit'] });
+  await new Promise((resolve) => game.stdout.once('data', resolve));
+  const libraries = [{ path: games }, { path: 'relative' }, { path: path.join(games, 'missing') }, {}];
+  assert.equal(await sweepViews(libraries, [tmp]), 1);
+  const rest = ['.xodus-chain-Link6', '.xodus-chain-Link6.lock', '.xodus-chain-NoLock3', '.xodus-chain-Runs2', '.xodus-chain-Runs2.lock', '.xodus-other-Keep4', '.xodus-other-Keep4.lock', 'Morrowind'];
+  assert.deepEqual([fs.readdirSync(games).sort(), fs.readdirSync(tmp)], [rest, []]);
+  const ended = new Promise((resolve) => game.once('close', resolve));
+  game.stdin.end(); await ended;
+  assert.equal(await sweepViews(libraries, [tmp]), 0);
+  assert.deepEqual([fs.readdirSync(games).sort(), fs.readdirSync(path.join(games, 'Morrowind'))], [rest.filter((n) => !n.includes('Runs2')), ['game.bin']]);
+});
+
+test('original Xbox games: their engine is checked, put in place, renewed and taken off again', { skip: process.platform !== 'linux' }, async (t) => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'passdeck-originals-'));
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const pack = (version, programs = ['nexus', 'xodus-cli-stage']) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'passdeck-pack-'));
+    fs.mkdirSync(path.join(dir, 'usr/bin'), { recursive: true });
+    for (const p of programs) fs.writeFileSync(path.join(dir, 'usr/bin', p), version, { mode: 0o755 });
+    fs.writeFileSync(path.join(dir, 'version'), `${version}\n`);
+    const bytes = execFileSync('tar', ['-C', dir, '-czf', '-', 'version', 'usr']);
+    fs.rmSync(dir, { recursive: true });
+    return { bytes, release: { version, url: `${FILES}engine-${version}/x.tar.gz`, size: bytes.length, sha256: require('node:crypto').createHash('sha256').update(bytes).digest('hex') } };
+  };
+  const make = ({ bytes, release: r }, extra = {}) => new Originals({ dataDir, supported: true, release: r, fetchFn: async () => new Response(bytes), ...extra });
+  const one = pack('0.6.4-1'), seen = [];
+  const o = make(one, { onChange: () => seen.push(o.view().percent) });
+  assert.deepEqual([o.image, o.outdated, o.view().on, o.settle()], [null, false, false, false]);
+  await o.get();
+  assert.deepEqual([o.image, seen[0], seen.includes(100), seen.at(-1)], [null, 0, true, null]); // nothing changes until no engine runs
+  assert.equal(o.settle(), true);
+  assert.deepEqual([o.image, o.outdated, o.view().on, fs.statSync(o.image).mode & 0o111, fs.readdirSync(dataDir)], [path.join(dataDir, 'engine-original/usr/bin/nexus'), false, true, 0o111, ['engine-original']]);
+
+  const damaged = make({ ...one, bytes: Buffer.concat([one.bytes.subarray(1), Buffer.from('x')]) });
+  await assert.rejects(damaged.get(), /damaged/);
+  await assert.rejects(make(one, { fetchFn: async () => { throw new TypeError('fetch failed'); } }).get(), /could not be reached/);
+  await assert.rejects(make(pack('0.6.4-3', ['nexus'])).get(), /does not hold/);
+  await assert.rejects(make(one, { supported: false }).get(), /not set up by its installer/);
+  assert.deepEqual([fs.readdirSync(dataDir), o.image !== null, damaged.view().busy], [['engine-original'], true, false]); // the one in use stays
+
+  const two = make(pack('0.6.4-2'));
+  assert.equal(two.outdated, true);
+  await two.get(); two.settle();
+  assert.deepEqual([two.outdated, fs.readFileSync(two.image, 'utf8')], [false, '0.6.4-2']);
+  two.remove();
+  assert.deepEqual([two.image, fs.readdirSync(dataDir)], [null, []]);
+});
+
+test('original Xbox games: the engine comes from this project, at a fixed version', () => {
+  assert.equal(RELEASE.url, `${FILES}engine-${RELEASE.version}/passdeck-engine-${RELEASE.version}.tar.gz`);
+  assert.match(RELEASE.sha256, /^[0-9a-f]{64}$/);
+  assert.ok(RELEASE.size > 1e6);
+});
+
 // ---------------------------------------------------------------- PassDeck's own updates
 
-const FILES = 'https://github.com/Supermedo/PassDeck/releases/download/';
 const release = (version, extra = {}, asset = {}) => ({ tag_name: `v${version}`, body: '## New\n- **Faster** [start](https://x.y)', assets: [
   { name: `passdeck-${version}.tar.gz`, size: 9, digest: `sha256:${'a'.repeat(64)}`, browser_download_url: `${FILES}v${version}/passdeck-${version}.tar.gz`, ...asset }], ...extra });
 

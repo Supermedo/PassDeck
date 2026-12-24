@@ -2,7 +2,9 @@
 // Original Xbox games come to PC in a package the usual engine can download but not start yet. It lists them
 // as "staged", and it does not delete them. So taking one off the device is up to PassDeck. An engine that
 // can start them still lists them as "staged", with launchAvailable set.
+const { execFile } = require('node:child_process');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 
 const isStaged = (game) => !!game && game.installState === 'staged';
@@ -27,4 +29,32 @@ async function removeStaged(request, game, libraries) {
   await fs.promises.rm(folder, { recursive: true });
 }
 
-module.exports = { isStaged, stagedFolder, removeStaged };
+/**
+ * Whether the saves of these games survive being synced with an Xbox has never been tried. So they stay on this device:
+ * a try here must not harm a save from there. The engine does not start the game if it cannot promise that.
+ */
+async function keepSavesHere(request, game) {
+  if (isStaged(game) && game.cloudSavesDisabled !== true) await request('update-game', game.id, { cloudSavesDisabled: true });
+}
+
+/**
+ * While such a game runs, its unpacked programs lie in a folder beside it. The engine deletes that folder afterwards,
+ * but when it was closed first, only at the next start of a game. So PassDeck looks too. A running game holds the lock
+ * of its folder; that one stays, and so does a folder without a lock. Says how many of them are still in use.
+ */
+async function sweepViews(libraries = [], places = [os.tmpdir()]) {
+  let used = 0;
+  if (process.platform !== 'linux') return used;
+  for (const place of new Set([...libraries.map((l) => l.path).filter((p) => typeof p === 'string' && path.isAbsolute(p)), ...places])) {
+    for (const entry of await fs.promises.readdir(place, { withFileTypes: true }).catch(() => [])) {
+      if (!entry.isDirectory() || !/^\.?xodus-chain-[A-Za-z0-9]+$/.test(entry.name)) continue;
+      const view = path.join(place, entry.name), lock = `${view}.lock`;
+      const [own, marker] = await Promise.all([view, lock].map((p) => fs.promises.lstat(p).catch(() => null)));
+      if (!own || !marker || !marker.isFile() || own.uid !== process.getuid()) continue;
+      await new Promise((resolve) => { execFile('flock', ['-n', '-E', '75', lock, 'rm', '-rf', '--', view, lock], (error) => { if (error && error.code === 75) used++; resolve(); }); });
+    }
+  }
+  return used;
+}
+
+module.exports = { isStaged, stagedFolder, removeStaged, keepSavesHere, sweepViews };

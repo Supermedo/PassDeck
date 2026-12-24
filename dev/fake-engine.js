@@ -104,6 +104,11 @@ const methods = {
     if (state.games.some((g) => g.id === id && g.installState !== 'ready')) throw new Refused('GAME_REMOVE_UNAVAILABLE', 'Finish the interrupted installation update before reviewing this folder');
     return { kind: 'managed', path: '/games/fake', deleteReview: '1:2:3' };
   },
+  'update-game': ([id, patch]) => {
+    const g = state.games.find((x) => x.id === id);
+    if (!g || Object.keys(patch).join() !== 'cloudSavesDisabled' || typeof patch.cloudSavesDisabled !== 'boolean') throw new Refused('BAD_ARGUMENTS', 'This game preference is not supported');
+    Object.assign(g, patch);
+  },
   'remove-game': ([id, how]) => {
     if (how !== 'library' || !state.games.some((g) => g.id === id)) throw new Refused('GAME_REMOVE_UNAVAILABLE', 'Game not found in this library');
     state.games = state.games.filter((g) => g.id !== id);

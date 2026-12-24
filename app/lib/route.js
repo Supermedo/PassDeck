@@ -32,9 +32,10 @@ function controlsOf(download) {
 
 /**
  * @returns {{primary:string, secondary:string[], note:string, installed:object|null, download:object|null, progress:number|null}}
- * Actions: play | cloud | install | downloads | remove | buy | none
+ * Actions: play | cloud | install | originals | downloads | remove | buy | none
  * A game marked `shop` is neither in Game Pass nor owned, so it can only be bought.
- * One marked `original` is an original Xbox game, whose PC version the usual engine cannot start yet.
+ * One marked `original` is an original Xbox game. The usual engine cannot start its PC version (`emulated`), and the
+ * action "originals" gets the one that can. With that engine, index() in ui/pages.js puts `emulated` in place of `pc`.
  */
 function decide(game, state) {
   const installed = findInstalled(game, state.games);
@@ -65,10 +66,12 @@ function decide(game, state) {
   const canInstall = !!game.pc && state.downloadsEnabled !== false;
   const buy = !game.owned && game.price && game.price.now > 0 && 'buy';
   const blocked = canInstall && !!game.pc.blocked;
-  if (cloud) return result('cloud', [canInstall && 'install', buy], blocked ? 'Play it from the cloud' : canInstall ? 'Play now, or install it on this device' : game.original ? 'Plays from the cloud. It cannot be installed here yet' : 'Cloud only');
+  const originals = !game.pc && !!game.emulated && state.downloadsEnabled !== false && !!(state.originals && state.originals.available) && 'originals';
+  if (cloud) return result('cloud', [canInstall && 'install', originals, buy], blocked ? 'Play it from the cloud' : canInstall || originals ? 'Play now, or install it on this device' : game.original ? 'Plays from the cloud. It cannot be installed here' : 'Cloud only');
   if (blocked) return result('none', ['install', buy], 'Its anti-cheat blocks SteamOS');
   if (canInstall) return result('install', [buy], 'Download only');
-  return result('none', [], game.pc ? 'Downloads are turned off' : game.original ? 'Original Xbox games cannot be installed here yet' : game.owned ? 'You own it, but it only runs on an Xbox console' : 'Not available on this device');
+  if (originals) return result('originals', [buy], 'An original Xbox game, download only');
+  return result('none', [], game.pc || (game.emulated && state.downloadsEnabled === false) ? 'Downloads are turned off' : game.original ? 'This original Xbox game cannot be installed here' : game.owned ? 'You own it, but it only runs on an Xbox console' : 'Not available on this device');
 }
 
 /** Picks the library with the most free space that fits; keeps the default when it fits. */

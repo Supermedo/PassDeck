@@ -9,18 +9,17 @@ const { Owned } = require('./lib/owned');
 const { SteamLibrary, playArgument } = require('./lib/steam');
 const { Settings } = require('./lib/settings');
 const { Cloud } = require('./lib/cloud');
-const { isStaged, stagedFolder, removeStaged } = require('./lib/staged');
+const { isStaged, stagedFolder, removeStaged, keepSavesHere, sweepViews } = require('./lib/staged');
 const { PadWatch, PadReader } = require('./lib/pads');
 const { pickLibrary, startable, GENRES } = require('./lib/route');
 const { Updater } = require('./lib/update');
+const { Originals } = require('./lib/originals');
 const system = require('./lib/system');
 
 const LANGUAGE = 'en-US';
 const RUNTIME_POLICY = { allowCachyos: false, allowPrerelease: false };
 const home = app.getPath('home');
 const dataDir = process.env.PASSDECK_DATA || path.join(process.env.XDG_DATA_HOME || path.join(home, '.local/share'), 'passdeck');
-// An engine that can also start original Xbox games goes beside the usual one. Without it nothing changes.
-const engineImage = process.env.PASSDECK_ENGINE || ['engine-original/usr/bin/nexus', 'engine/Nexus-x86_64.AppImage'].map((x) => path.join(dataDir, x)).find((x, i) => i || fs.existsSync(x));
 
 fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
 app.setPath('userData', path.join(dataDir, 'browser'));
@@ -38,13 +37,15 @@ const catalog = new Catalog({ file: path.join(dataDir, 'catalog.json') });
 const store = new Store({ catalog });
 const owned = new Owned({ file: path.join(dataDir, 'owned.json'), catalog });
 const steam = new SteamLibrary({ dataDir });
+const installed = process.platform === 'linux' && path.join(__dirname) === path.join(dataDir, 'app') && fs.existsSync(path.join(dataDir, 'bin/passdeck'));
 const updater = new Updater({
-  dataDir, current: app.getVersion(),
-  supported: process.platform === 'linux' && path.join(__dirname) === path.join(dataDir, 'app') && fs.existsSync(path.join(dataDir, 'bin/passdeck')),
+  dataDir, current: app.getVersion(), supported: installed,
   automatic: () => settings.get('autoUpdate'),
   allowed: () => !streaming && !playing && !direct && !quitting, // games come first
   onChange: () => push(),
 });
+const originals = new Originals({ dataDir, supported: installed && !process.env.PASSDECK_ENGINE, onChange: () => push() });
+let engineImage = '';          // the program of the engine in use
 const wanted = steam.saved(playArgument(process.argv) || ''); // the game whose Steam entry started us
 let direct = wanted;           // while set, leaving that game closes PassDeck, like any game in Steam
 let window = null, cloud = null, engine = null, quitting = false;
@@ -91,6 +92,7 @@ function view() {
     libraries: ((snap.gameLibraries && snap.gameLibraries.locations) || []).map((l) => ({ ...l, isDefault: !!l.default })),
     drives,
     update: updater.view(),
+    originals: originals.view(),
     start: direct, // the game whose Steam entry started us, while it is the only thing on screen
     closing: quitting,
     steam: { available: steam.available, games: steam.games },
@@ -115,6 +117,8 @@ const notice = (text, tone = 'info') => window && !window.isDestroyed() && windo
 
 async function startEngine() {
   if (!settings.get('downloads') || (engine && engine.child)) return;
+  originals.settle();
+  engineImage = process.env.PASSDECK_ENGINE || originals.image || path.join(dataDir, 'engine/Nexus-x86_64.AppImage');
   if (!fs.existsSync(engineImage)) {
     engine = { status: 'missing', error: 'The download engine is not installed. Run the PassDeck installer again.', snapshot: null };
     return push();
@@ -140,6 +144,19 @@ async function startEngine() {
     if (streaming) await holdLimit(); // the stream was faster than the engine
   } catch (error) { console.error('[engine]', error.message); }
   push();
+}
+async function restartEngine(meanwhile = () => {}) {
+  if (engine && engine.child) await engine.stop();
+  meanwhile();
+  engine = null;
+  await startEngine();
+}
+/** Deletes unpacked programs of original Xbox games that no game uses any more. */
+const sweep = () => sweepViews(((engine && engine.snapshot && engine.snapshot.gameLibraries && engine.snapshot.gameLibraries.locations) || [])).catch(() => 0);
+/** Another version of the engine for original Xbox games, wanted by a new PassDeck. It is put in place at the next start. */
+async function renewOriginals() {
+  if (!originals.outdated || originals.busy || !settings.get('autoUpdate') || streaming || playing || direct || quitting) return;
+  await originals.get().catch((error) => console.error('[originals]', error.message));
 }
 
 /** The downloads sign-in runs in a browser, which never asks for Steam's keyboard. So PassDeck does: once the
@@ -170,6 +187,7 @@ async function prepareProfile(e) {
   if (settings.get('heldLimit') !== null) await releaseLimit(e);
   await refreshRuntimes(e);
   await refreshBrowsers(e);
+  sweep(); // PassDeck may have been closed during a game
   e.prepared = true;
   await continueDownloads(e);
 }
@@ -242,6 +260,7 @@ function followSession(op) {
   }
   const { started } = playing;
   gameOver();
+  for (const wait of [3, 20, 90]) setTimeout(sweep, wait * 1000).unref(); // Windows' helpers can live on for a while
   showHub();
   // A failed start is reported by the play call itself.
   if (started && op.status === 'failed') { direct = null; notice(op.phase || 'The game closed with an error.', 'bad'); }
@@ -387,6 +406,7 @@ const calls = {
     playing = { before, started: false };
     if (direct) direct.begun = true;
     try {
+      await keepSavesHere((...a) => engine.request(...a), onDevice(gameId));
       await engine.request('launch-game', ...args);
       if (playing) playing.started = true;
       if (id) settings.played(str(id, PRODUCT), 'device');
@@ -414,7 +434,7 @@ const calls = {
     const e = need(), game = onDevice(str(gameId, ID));
     if (!isStaged(game)) return e.request('game-removal-preview', gameId);
     await stagedFolder(game, libraryRows());
-    return { deleteReview: '0', staged: true };
+    return { deleteReview: '0', neverRan: !startable(game) };
   },
   remove: ({ gameId, review }) => {
     const e = need(), game = onDevice(str(gameId, ID));
@@ -430,7 +450,20 @@ const calls = {
     return need().request('add-game-library', drive.games);
   },
   'library-default': ({ id }) => need().request('set-default-game-library', str(id, /^[a-z0-9-]{1,80}$/)),
-  'engine-restart': async () => { if (engine && engine.child) await engine.stop(); engine = null; await startEngine(); },
+  'engine-restart': () => restartEngine(),
+  // The engine that can also start original Xbox games takes the place of the usual one, and leaves it again.
+  'originals-add': async () => {
+    await originals.get();
+    if (playing) return { later: true }; // startEngine() puts it in place the next time
+    await restartEngine();
+    if (!settings.get('downloads') || (engine && engine.status === 'ready')) return {};
+    await restartEngine(() => originals.remove());
+    throw new Error('The engine for original Xbox games does not run on this device, so PassDeck uses the usual one again.');
+  },
+  'originals-remove': async () => {
+    if (playing) throw new Error('Leave your game first.');
+    await restartEngine(() => originals.remove());
+  },
   'update-check': () => updater.check({ asked: true }),
   'update-install': () => updater.install(),
   // bin/passdeck puts the new version in place and starts it.
@@ -518,6 +551,7 @@ app.whenReady().then(async () => {
   steam.refresh().then(() => { push(); return steam.repair(); }).catch((error) => console.error('[pictures]', error.message));
   startEngine();
   updater.start();
+  setTimeout(renewOriginals, 40000).unref();
   setInterval(push, 15000).unref();
 });
 app.on('window-all-closed', () => app.quit());
@@ -526,10 +560,13 @@ app.on('before-quit', (event) => {
   reader.stop();
   followSignIn(false);
   updater.close();
+  originals.close();
   if (quitting || !engine || !engine.child) return;
   event.preventDefault();
   quitting = true;
   push();
   (cloud && cloud.active ? releaseLimit().catch(() => {}) : Promise.resolve())
-    .then(() => engine.stop()).finally(() => app.quit());
+    .then(() => engine.stop())
+    .then(async () => { for (let i = 0; i < 5 && await sweep(); i++) await new Promise((resolve) => setTimeout(resolve, 1000)); })
+    .finally(() => app.quit());
 });

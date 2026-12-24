@@ -37,6 +37,28 @@ function readRelease(data, files = FILES) {
   return { version, url: asset.browser_download_url, size: asset.size, sha256: sha[1], notes: plain(data.body) };
 }
 
+/** Saves a file whose size and checksum are known. Anything else is an error. `stop` ends it, and so does silence. */
+async function download({ fetch: get, url, file, size, sha256, stop, onPercent = () => {} }) {
+  let timer = null;
+  const alive = () => { clearTimeout(timer); timer = setTimeout(() => stop.abort(), 30000); };
+  const out = await fs.promises.open(file, 'w', 0o600), hash = crypto.createHash('sha256');
+  try {
+    alive();
+    const response = await get(url, { headers: { 'user-agent': 'PassDeck' }, signal: stop.signal });
+    if (!response.ok) throw new Error(`GitHub answered with error ${response.status}. Try again later.`);
+    let done = 0;
+    for await (const chunk of response.body) {
+      alive();
+      done += chunk.length;
+      if (done > size) break;
+      hash.update(chunk);
+      await out.write(chunk);
+      onPercent(Math.floor((done / size) * 100));
+    }
+    if (done !== size || hash.digest('hex') !== sha256) throw new Error('The download was damaged, so it was not used. Try again.');
+  } finally { clearTimeout(timer); await out.close(); }
+}
+
 class Updater {
   /** `allowed` says whether this is a good moment for a download that nobody asked for. */
   constructor({ dataDir, current, supported, automatic = () => true, allowed = () => true, onChange = () => {}, fetchFn = fetch, latest = LATEST, files = FILES, now = Date.now }) {
@@ -116,7 +138,10 @@ class Updater {
     await fs.promises.mkdir(unpacked, { recursive: true, mode: 0o700 });
     try {
       this.#set({ status: 'downloading', version, percent: 0 });
-      await this.#download(url, file, size, sha256, (percent) => { if (percent !== this.state.percent) this.#set({ status: 'downloading', version, percent }); });
+      this.stop = new AbortController();
+      await download({ fetch: this.fetch, url, file, size, sha256, stop: this.stop,
+        onPercent: (percent) => { if (percent !== this.state.percent) this.#set({ status: 'downloading', version, percent }); } });
+      this.stop = null;
       this.#set({ status: 'preparing', version });
       await this.#run('tar', ['-xzf', file, '-C', unpacked, '--no-same-owner']);
       const inside = JSON.parse(await fs.promises.readFile(path.join(unpacked, 'app/package.json'), 'utf8'));
@@ -128,29 +153,7 @@ class Updater {
       await fs.promises.rm(this.#file('skipped'), { force: true });
       this.notes = { version, text: notes };
       this.#set({ status: 'ready', version });
-    } finally { await fs.promises.rm(folder, { recursive: true, force: true }).catch(() => {}); }
-  }
-
-  async #download(url, file, size, sha256, onPercent) {
-    const stop = this.stop = new AbortController();
-    let timer = null;
-    const alive = () => { clearTimeout(timer); timer = setTimeout(() => stop.abort(), 30000); };
-    const out = await fs.promises.open(file, 'w', 0o600), hash = crypto.createHash('sha256');
-    try {
-      alive();
-      const response = await this.fetch(url, { headers: { 'user-agent': 'PassDeck' }, signal: stop.signal });
-      if (!response.ok) throw new Error(`GitHub answered with error ${response.status}. Try again later.`);
-      let done = 0;
-      for await (const chunk of response.body) {
-        alive();
-        done += chunk.length;
-        if (done > size) break;
-        hash.update(chunk);
-        await out.write(chunk);
-        onPercent(Math.floor((done / size) * 100));
-      }
-      if (done !== size || hash.digest('hex') !== sha256) throw new Error('The download was damaged, so it was not used. Try again.');
-    } finally { clearTimeout(timer); this.stop = null; await out.close(); }
+    } finally { this.stop = null; await fs.promises.rm(folder, { recursive: true, force: true }).catch(() => {}); }
   }
 
   /** Runs a program and reads what it says: its own lines, and the percentage of curl's progress bar. */
@@ -189,4 +192,4 @@ class Updater {
   }
 }
 
-module.exports = { Updater, readRelease, newer, plain };
+module.exports = { Updater, download, readRelease, newer, plain };

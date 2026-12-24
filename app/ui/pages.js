@@ -286,6 +286,7 @@ const pages = {
     const looks = {
       play: ['play', 'Play', 'On this device', 'go'],
       cloud: ['cloud', 'Play from cloud', g.cloud && (g.cloud.touch ? 'Controller or touch' : 'With a controller'), 'go'],
+      originals: ['down', 'Install', App.S.originals.busy ? `Getting ready, ${App.S.originals.percent || 0}%` : 'Needs one more download first', 'go'],
       install: ['down', blocked ? 'Install anyway' : 'Install', esc(g.pc && size(g.pc.bytes)), 'go'],
       buy: ['store', free ? 'Get it free' : 'Buy', free ? '' : cost(g), 'go'],
       pause: ['pause', 'Pause', ''], resume: ['play', 'Resume', '', 'go'], cancel: ['cancel', 'Cancel', ''],
@@ -309,8 +310,9 @@ const pages = {
     const tips = [
       r.primary === 'buy' && 'You buy on Microsoft’s own page, with your Microsoft account. PassDeck never sees your payment details.',
       g.shop && !g.pc && !g.cloud && 'This game only runs on an Xbox console. You could not play it here.',
-      g.original && !g.pc && !Route.startable(r.installed) && 'This is an original Xbox game. Microsoft’s PC version of it does not start on Linux yet, so PassDeck does not offer the download.',
-      g.original && g.pc && 'This is an original Xbox game. Starting its PC version on Linux is new, so it may not work yet.',
+      g.original && !g.pc && !g.emulated && !Route.startable(r.installed) && 'This is an original Xbox game. There is no PC version of it that you could install here.',
+      g.original && (g.pc || g.emulated) && !Route.startable(r.installed) && 'This is an original Xbox game. Playing its PC version on Linux is new, so it may not work yet.',
+      g.original && (g.pc || g.emulated) && 'When you play the installed game, its saves stay on this device. They are not synced with your Xbox or the cloud.',
       blocked && !r.installed && 'The PC version’s anti-cheat is listed as blocking Linux, so it probably will not run here. Source: areweanticheatyet.com.',
       g.pc && g.pc.risky && 'The PC version’s anti-cheat has known problems on Linux, so online play may not work. Source: areweanticheatyet.com.',
       g.cloud && g.pc && g.cloud.id !== g.pc.id && 'The cloud and PC versions are separate releases, so your save may not carry over between them.',
@@ -397,6 +399,9 @@ const pages = {
       ...S.libraries.map(place),
       ...S.drives.filter((d) => !added.has(d.games)).map((d) => item(`drv-${d.dir}`, `Use ${d.name} for games`, `${size(d.free)} free`, 'Add', 'drive', d.dir)),
       e.signedIn ? item('out', 'Sign out of downloads', 'Installed games stay, but may not start until you sign in again', '', 'sign-out') : ''] : [];
+    const o = S.originals, extra = !S.downloadsEnabled || !o.available ? ''
+      : item('originals', 'Original Xbox games', o.on ? 'Their PC versions can be installed and played here' : 'Installs their PC versions, such as Morrowind. New, so not every game works',
+        o.busy ? `${o.percent || 0}%` : o.on ? 'On' : 'Turn on', 'originals', '', o.on);
     const u = S.update, late = u.skipped && u.status !== 'ready' ? `Version ${u.skipped} did not start on this device. PassDeck waits for the one after it` : null;
     const [text, val] = {
       off: ['This copy was not set up by the installer, so it does not update itself', ''],
@@ -423,6 +428,7 @@ const pages = {
       <h2>Downloads</h2>
       ${toggle('downloads', 'PC game downloads', 'Uses Nexus Launcher, an unofficial engine')}
       ${downloads.join('')}
+      ${extra}
       <h2>General</h2>
       ${item('region', 'Region', 'Decides which games are listed', regions.of(s.market || 'US'), 'go', 'welcome')}
       ${item('reload', 'Refresh all game lists', games.length ? `${games.length} in Game Pass${App.owned ? `, ${App.owned.length} owned` : ''}` : 'Not loaded', 'Refresh', 'reload')}

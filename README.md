@@ -6,7 +6,7 @@ install PC games, in one controller-first app. You never need Desktop Mode, not 
 PassDeck is unofficial. It is not made or approved by Microsoft, Xbox or Valve. You need your
 own Game Pass subscription.
 
-**Status: 0.5. Used on one real Steam Deck, running Anatase, and one ROG Ally, running Bazzite; not yet tried on SteamOS.** See [What was tested](#what-was-tested).
+**Status: 0.6. Used on one real Steam Deck, running Anatase, and one ROG Ally, running Bazzite; not yet tried on SteamOS.** See [What was tested](#what-was-tested).
 
 ![PassDeck's Home tab, with popular Game Pass games](docs/screenshots/home.jpg)
 
@@ -106,6 +106,13 @@ unless you paused them.
 **Owned games** use the same sign-in as installed games. Games that only run on a console are listed too,
 and marked.
 
+**Original Xbox games**, such as Morrowind, have PC versions that the usual download engine cannot start. Press
+**Install** on such a game, or turn on **Settings > Original Xbox games**, and PassDeck gets a
+[changed engine](engine-original/) that can, 31 MB. It takes the place of the usual one until you turn it off
+again. You still need the game in Game Pass or your own copy, and the internet each time you start it. This is
+new, and only Morrowind has been tried so far. Its saves stay on the device: syncing them with an Xbox has not been
+tried, so PassDeck turns that off for these games.
+
 **Buying** happens on Microsoft's own store page, which PassDeck opens for the game you picked. PassDeck
 never sees your payment details.
 
@@ -157,8 +164,8 @@ What it does for you:
 - **Many PC games will not run.** Support for Game Pass PC games on Linux is new. The engine does the
   work, and PassDeck cannot fix a game it does not support.
 - Games with strict anti-cheat usually do not run when installed. Many can be streamed.
-- **Original Xbox games, such as Morrowind and Fuzion Frenzy, only play from the cloud.** The engine can download
-  their PC versions but [not start them yet](https://github.com/domsvoboda/nexus-launcher/issues/222), so PassDeck does not offer the download.
+- **Original Xbox games may not work when installed.** They need the changed engine, and one can still have wrong
+  pictures, stop, or not start at all. Many can be streamed.
 - Microsoft can change its pages or services at any time and break either half.
 - Streaming needs a Game Pass plan and region that include cloud play. For many games you own, Microsoft
   asks for a plan as well.
@@ -169,13 +176,14 @@ What it does for you:
 
 ## What was tested
 
-On a real Steam Deck running Anatase: installing PassDeck 0.1 to 0.4.2, and with 0.1 streaming and playing
+On a real Steam Deck running Anatase: installing PassDeck 0.1 to 0.5.0, and with 0.1 streaming and playing
 installed games. What is new in 0.3 and 0.4 has not been confirmed there yet.
 
 On a real ROG Ally running Bazzite: installing PassDeck 0.4 to 0.5.0, moving around in PassDeck with the Ally's
 own controller (needs 0.4.1), and the Steam keyboard opening by itself on Microsoft's sign-in page (needs
 0.4.2). In cloud games there is no vibration when Steam shows several controllers, as it does on the Ally.
-The engine there downloaded two versions of Morrowind for the original Xbox and refused to start either.
+With the engine for original Xbox games, Morrowind ran there and could be played. BLiNX and Grabbed by the
+Ghoulies were installed there, but not started yet.
 
 On a PC, with Fedora Linux in WSL:
 
@@ -193,10 +201,11 @@ On a PC, with Fedora Linux in WSL:
   while PassDeck is closed, idle or already streaming.
 - Updates, against a stand-in GitHub: found and installed by itself and by hand, with a new download engine,
   damaged downloads, a version that crashes or hangs, and losing power at every step.
+- Turning original Xbox games on and off, with both real engines, a stand-in GitHub, and an engine that does not run.
 - The installer: pairing with Valve's own service code, install, update, fallback and uninstall, with SSH
   and Steam as stand-ins.
 
-Not tested: an update on a real device, pairing with a real SteamOS device, a completed purchase, the list of owned games with a real
+Not tested: an update on a real device, turning on original Xbox games on a real device, pairing with a real SteamOS device, a completed purchase, the list of owned games with a real
 account, and progress of a real download.
 
 ## Develop
@@ -214,6 +223,7 @@ A new version: raise `version` in `app/package.json`, describe it in `CHANGELOG.
 | --- | --- |
 | `app/` | The Electron app. `lib/route.js` decides what the main button does; `lib/steam.py` talks to Steam; `lib/update.js` gets new versions |
 | `installer/` | The Windows script, and `deck/` with what runs on the Deck. `deck/passdeck.sh` starts PassDeck and puts updates in place |
+| `engine-original/` | The source of the engine for original Xbox games: what is changed, and how to build it. `app/lib/originals.js` gets it |
 | `dev/` | A stand-in download engine for working without an account, `art.js`, which draws the icon and Steam artwork, and `release.js` |
 
 ## Built on
@@ -224,9 +234,12 @@ A new version: raise `version` in `app/package.json`, describe it in `CHANGELOG.
 - [Are We Anti-Cheat Yet](https://github.com/AreWeAntiCheatYet/AreWeAntiCheatYet) (MIT): anti-cheat status
 
 Nexus Launcher and Electron are downloaded during installation from their own release pages, at fixed
-versions with checked checksums. They are not part of this folder.
+versions with checked checksums. They are not part of this folder. The engine for original Xbox games is built from
+Nexus Launcher and [Nexus Backend](https://github.com/domsvoboda/nexus-backend) (GPL-3.0) with the changes in
+`engine-original/`; its [release](https://github.com/Supermedo/PassDeck/releases/tag/engine-0.6.4-1) holds the program and its complete source.
 
 ## License
 
-PassDeck's own code is under the [MIT license](LICENSE). The game pictures in the screenshots belong to their
+PassDeck's own code is under the [MIT license](LICENSE). In `engine-original/`, the changes to Nexus Backend are under
+[GPL-3.0](https://github.com/domsvoboda/nexus-backend/blob/main/LICENSE), like the program they belong to. The game pictures in the screenshots belong to their
 publishers and are only there to show the app.
