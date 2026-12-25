@@ -2,6 +2,12 @@
 
 PassDeck shows the part for its own version under Settings > What's new.
 
+## 0.6.1
+
+- Installed games now send their picture straight to the screen in Gaming Mode, as Steam's own games do. Without it, some games can stay black, such as DOOM: The Dark Ages with Frame Generation on.
+- If a game stays black or looks wrong with this, turn off Settings > Direct picture for installed games.
+- Bazzite: PassDeck now updates itself there too, and Original Xbox games can be turned on. Until now it wrongly said that it was not set up by the installer.
+
 ## 0.6.0
 
 - Original Xbox games: their PC versions can now be installed and played, such as Morrowind. Turn it on under Settings, or press Install on such a game. This is new, and only Morrowind has been tried so far.

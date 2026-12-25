@@ -106,7 +106,8 @@ const methods = {
   },
   'update-game': ([id, patch]) => {
     const g = state.games.find((x) => x.id === id);
-    if (!g || Object.keys(patch).join() !== 'cloudSavesDisabled' || typeof patch.cloudSavesDisabled !== 'boolean') throw new Refused('BAD_ARGUMENTS', 'This game preference is not supported');
+    const tools = patch.launchTools, fine = Object.keys(patch).join() === (tools ? 'launchTools' : 'cloudSavesDisabled') && (tools ? typeof tools.launchOptions === 'string' : typeof patch.cloudSavesDisabled === 'boolean');
+    if (!g || !fine) throw new Refused('BAD_ARGUMENTS', 'This game preference is not supported');
     Object.assign(g, patch);
   },
   'remove-game': ([id, how]) => {

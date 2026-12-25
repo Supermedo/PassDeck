@@ -9,6 +9,7 @@ const DEFAULTS = {
   streamLimitMiB: 1,
   microphone: false,        // let cloud games use the mic
   hardwareVideo: true,
+  directPicture: true,      // installed games draw straight to the screen, as Steam's own do
   autoUpdate: true,         // download new versions of PassDeck by itself
   recent: [],               // [{id, at, how}]
   onDevice: [],             // product ids that were installed when last seen

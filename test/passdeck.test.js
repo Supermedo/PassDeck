@@ -19,7 +19,8 @@ const { decide, startable, pickLibrary, progressOf, controlsOf } = require('../a
 const { parseBrowsers, parseMounts, steamKeyboard } = require('../app/lib/system');
 const { Settings } = require('../app/lib/settings');
 const { isStaged, removeStaged, keepSavesHere, sweepViews } = require('../app/lib/staged');
-const { Updater, readRelease, newer, plain } = require('../app/lib/update');
+const { directWay, withWay, setWay } = require('../app/lib/picture');
+const { Updater, isInstalled, readRelease, newer, plain } = require('../app/lib/update');
 const { Originals, RELEASE } = require('../app/lib/originals');
 // cloud.js only needs Electron once a window exists.
 const load = Module._load;
@@ -565,6 +566,34 @@ test('engine: one that can start original Xbox games starts them, and PassDeck s
   assert.deepEqual(fs.readdirSync(games), []);
 });
 
+test('engine: a game gets the direct picture path that Steam gave PassDeck, and keeps its own start settings', async (t) => {
+  const steam = { ENABLE_GAMESCOPE_WSI: '1', GAMESCOPE_WAYLAND_DISPLAY: 'gamescope-0', XDG_RUNTIME_DIR: '/run/user/1000' };
+  const there = (file) => file === '/run/user/1000/gamescope-0', way = 'ENABLE_GAMESCOPE_WSI=1 GAMESCOPE_WAYLAND_DISPLAY=gamescope-0 ';
+  assert.equal(directWay(steam, there), way);
+  for (const other of [{}, { ...steam, ENABLE_GAMESCOPE_WSI: '0' }, { ...steam, GAMESCOPE_WAYLAND_DISPLAY: undefined }, { ...steam, GAMESCOPE_WAYLAND_DISPLAY: 'x y' }, { ...steam, GAMESCOPE_WAYLAND_DISPLAY: '/run/other/socket' }, { ...steam, GAMESCOPE_WAYLAND_DISPLAY: 'gamescope-1' }, { ...steam, XDG_RUNTIME_DIR: '' }]) assert.equal(directWay(other, there), '');
+  for (const own of ['', 'A=1 %command%', 'mangohud %command% -novid']) { // on twice, on another screen, and off again
+    const on = withWay(own, way);
+    assert.equal(on, way + (own || '%command%'));
+    assert.equal(withWay(on, way), on);
+    assert.equal(withWay(on, way.replace('-0', '-1')), on.replace('gamescope-0', 'gamescope-1'));
+    assert.equal(withWay(on, ''), own);
+  }
+  for (const own of ['DISABLE_GAMESCOPE_WSI=1 %command%', 'A=1 ENABLE_GAMESCOPE_WSI=0 %command%', '%command%']) assert.equal(withWay(own, ''), own);
+  assert.equal(withWay('DISABLE_GAMESCOPE_WSI=1 %command%', way), 'DISABLE_GAMESCOPE_WSI=1 %command%');
+
+  const e = fake({ FAKE_INSTALLED: `${ID(4)},${ID(5)}`, FAKE_STAGED: ID(5), FAKE_STARTS: '1' });
+  t.after(() => e.stop());
+  await e.start();
+  const asked = [], request = (...args) => { asked.push(args); return e.request(...args); };
+  const [game, original] = e.snapshot.games;
+  assert.equal(await setWay(request, { ...game, launchTools: { mangoHud: true } }, way), true);
+  assert.deepEqual(asked, [['update-game', game.id, { launchTools: { mangoHud: true, launchOptions: `${way}%command%` } }]]);
+  const set = (await until(e, (s) => s.games[0].launchTools)).games[0];
+  assert.deepEqual([await setWay(request, set, way), await setWay(request, original, way), await setWay(request, undefined, way), await setWay(request, game, '')], [false, false, false, false]);
+  assert.equal(asked.length, 1); // nothing to change, so nothing asked
+  assert.equal(await setWay(async () => { throw new Error('busy'); }, game, way), false); // the game starts all the same
+});
+
 test('engine: a download shows no size, then progress; it pauses, and what a restart left can be resumed', async (t) => {
   const e = fake({ FAKE_SPEED: '5', FAKE_UNFINISHED: ID(6) });
   t.after(() => e.stop()); // also when a check fails, or the run would never end
@@ -666,6 +695,19 @@ test('original Xbox games: the engine comes from this project, at a fixed versio
 
 const release = (version, extra = {}, asset = {}) => ({ tag_name: `v${version}`, body: '## New\n- **Faster** [start](https://x.y)', assets: [
   { name: `passdeck-${version}.tar.gz`, size: 9, digest: `sha256:${'a'.repeat(64)}`, browser_download_url: `${FILES}v${version}/passdeck-${version}.tar.gz`, ...asset }], ...extra });
+
+test('updates: the installed copy knows itself, also when the home folder is a link as on Bazzite', (t) => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'passdeck-home-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const place = (home) => path.join(root, home, 'player/passdeck');
+  for (const folder of ['app', 'bin', 'other']) fs.mkdirSync(path.join(place('var-home'), folder), { recursive: true });
+  fs.symlinkSync(path.join(root, 'var-home'), path.join(root, 'home'), 'junction');
+  const running = path.join(place('var-home'), 'app'); // Node gives this folder without links
+  assert.equal(isInstalled(running, place('home')), false); // the start script is missing
+  fs.writeFileSync(path.join(place('var-home'), 'bin/passdeck'), '');
+  assert.deepEqual([isInstalled(running, place('home')), isInstalled(running, place('var-home'))], [true, true]);
+  assert.deepEqual([isInstalled(path.join(place('var-home'), 'other'), place('home')), isInstalled(running, path.join(root, 'nowhere'))], [false, false]);
+});
 
 test('updates: only a later version counts', () => {
   for (const [a, b, want] of [['0.5.1', '0.5.0', true], ['0.10.0', '0.9.9', true], ['1.0.0', '0.99.0', true], ['0.5.0', '0.5.0', false], ['0.4.9', '0.5.0', false], ['0.5', '0.4.0', false], ['0.6.0-beta', '0.5.0', false], [undefined, '0.5.0', false]]) assert.equal(newer(a, b), want, `${a} ${b}`);

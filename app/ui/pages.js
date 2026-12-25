@@ -427,6 +427,7 @@ const pages = {
       ${item('cloud-out', 'Sign out of cloud play', 'Clears the Xbox sign-in kept on this device', '', 'cloud-out')}
       <h2>Downloads</h2>
       ${toggle('downloads', 'PC game downloads', 'Uses Nexus Launcher, an unofficial engine')}
+      ${S.downloadsEnabled ? toggle('directPicture', 'Direct picture for installed games', 'Like Steam’s own games. Turn it off if a game stays black or looks wrong') : ''}
       ${downloads.join('')}
       ${extra}
       <h2>General</h2>

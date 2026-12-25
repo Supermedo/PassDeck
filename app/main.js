@@ -10,9 +10,10 @@ const { SteamLibrary, playArgument } = require('./lib/steam');
 const { Settings } = require('./lib/settings');
 const { Cloud } = require('./lib/cloud');
 const { isStaged, stagedFolder, removeStaged, keepSavesHere, sweepViews } = require('./lib/staged');
+const { directWay, setWay } = require('./lib/picture');
 const { PadWatch, PadReader } = require('./lib/pads');
 const { pickLibrary, startable, GENRES } = require('./lib/route');
-const { Updater } = require('./lib/update');
+const { Updater, isInstalled } = require('./lib/update');
 const { Originals } = require('./lib/originals');
 const system = require('./lib/system');
 
@@ -37,7 +38,7 @@ const catalog = new Catalog({ file: path.join(dataDir, 'catalog.json') });
 const store = new Store({ catalog });
 const owned = new Owned({ file: path.join(dataDir, 'owned.json'), catalog });
 const steam = new SteamLibrary({ dataDir });
-const installed = process.platform === 'linux' && path.join(__dirname) === path.join(dataDir, 'app') && fs.existsSync(path.join(dataDir, 'bin/passdeck'));
+const installed = process.platform === 'linux' && isInstalled(__dirname, dataDir);
 const updater = new Updater({
   dataDir, current: app.getVersion(), supported: installed,
   automatic: () => settings.get('autoUpdate'),
@@ -328,7 +329,7 @@ const calls = {
   settings: async (patch) => {
     const clean = {};
     if ('market' in patch) clean.market = str(patch.market, /^[A-Z]{2}$/);
-    for (const k of ['downloads', 'slowDownloads', 'microphone', 'hardwareVideo', 'autoUpdate', 'noticeAccepted']) if (k in patch) clean[k] = !!patch[k];
+    for (const k of ['downloads', 'slowDownloads', 'microphone', 'hardwareVideo', 'directPicture', 'autoUpdate', 'noticeAccepted']) if (k in patch) clean[k] = !!patch[k];
     if ('streamLimitMiB' in patch) clean.streamLimitMiB = Math.min(100, Math.max(0.25, Number(patch.streamLimitMiB) || 1));
     settings.set(clean);
     if (clean.downloads === false && engine && engine.child) await engine.stop();
@@ -407,6 +408,7 @@ const calls = {
     if (direct) direct.begun = true;
     try {
       await keepSavesHere((...a) => engine.request(...a), onDevice(gameId));
+      await setWay((...a) => engine.request(...a), onDevice(gameId), settings.get('directPicture') ? directWay(process.env) : '');
       await engine.request('launch-game', ...args);
       if (playing) playing.started = true;
       if (id) settings.played(str(id, PRODUCT), 'device');

@@ -11,6 +11,16 @@ const LATEST = 'https://api.github.com/repos/Supermedo/PassDeck/releases/latest'
 const FILES = 'https://github.com/Supermedo/PassDeck/releases/download/';
 const EVERY = 6 * 3600e3;
 const LARGEST = 64 << 20;
+/**
+ * Whether the installer set this copy up, so that it may replace itself. The folders are compared as they really are:
+ * on Bazzite and its relatives /home is a link to /var/home, and Node gives the running program's folder without links.
+ */
+function isInstalled(appFolder, dataDir) {
+  const real = (folder) => { try { return fs.realpathSync(folder); } catch { return null; } };
+  const own = real(appFolder);
+  return !!own && own === real(path.join(dataDir, 'app')) && fs.existsSync(path.join(dataDir, 'bin/passdeck'));
+}
+
 const VERSION = /^\d{1,4}\.\d{1,4}\.\d{1,4}$/;
 
 /** Whether version a comes after version b. */
@@ -192,4 +202,4 @@ class Updater {
   }
 }
 
-module.exports = { Updater, download, readRelease, newer, plain };
+module.exports = { isInstalled, Updater, download, readRelease, newer, plain };
