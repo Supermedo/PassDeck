@@ -67,7 +67,7 @@ function decide(game, state) {
   const buy = !game.owned && game.price && game.price.now > 0 && 'buy';
   const blocked = canInstall && !!game.pc.blocked;
   const originals = !game.pc && !!game.emulated && state.downloadsEnabled !== false && !!(state.originals && state.originals.available) && 'originals';
-  if (cloud) return result('cloud', [canInstall && 'install', originals, buy], blocked ? 'Play it from the cloud' : canInstall || originals ? 'Play now, or install it on this device' : game.original ? 'Plays from the cloud. It cannot be installed here' : 'Cloud only');
+  if (cloud) return result('cloud', [canInstall && 'install', originals, buy], blocked ? 'Play it from the cloud' : canInstall || originals ? 'Play now, or install it on this device' : game.original ? 'Plays from the cloud. It cannot be installed here' : game.pc ? 'Play it from the cloud. To install it, turn on PC game downloads in Settings' : 'Cloud only');
   if (blocked) return result('none', ['install', buy], 'Its anti-cheat blocks SteamOS');
   if (canInstall) return result('install', [buy], 'Download only');
   if (originals) return result('originals', [buy], 'An original Xbox game, download only');

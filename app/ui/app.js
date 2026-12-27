@@ -311,15 +311,21 @@ function showRunning() {
   modalReturn = 'act-return'; // not "Exit game", which had the focus while the game started
 }
 
+const UNCONFIRMED = 'LIBRARY_UNAVAILABLE'; // see lib/account.js
 async function install(g) {
   const e = App.S.engine;
   if (!(e.status === 'ready' && e.signedIn && e.runtime)) { say('Finish these steps once, then install any game.'); return go('setup'); }
+  if (e.signingIn) return go('setup');
   const waiting = { close: closeModal };
   openModal(`<h2>${esc(g.title)}</h2><p>Checking your licence and the download.</p><button class="f btn" data-first data-modal="close">Cancel</button>`, waiting);
   let plan;
   try { plan = await call('plan', { id: g.pc.id }); } catch (error) {
-    if (onModal === waiting) { closeModal(); say(error.message, 'bad'); }
-    return undefined;
+    if (onModal !== waiting) return undefined;
+    closeModal();
+    if (error.code !== UNCONFIRMED) return say(error.message, 'bad');
+    e.again = true; // the page is told a moment later
+    say('Microsoft did not confirm your licences. Sign in once more with the same account, then install the game.', 'bad');
+    return go('setup');
   }
   if (onModal !== waiting) return undefined; // cancelled meanwhile
   if (!plan.choices.length) { closeModal(); return say(plan.unavailable || 'This game cannot be installed on SteamOS yet.', 'bad'); }
@@ -436,8 +442,14 @@ const acts = {
   'find-pc': () => { Object.assign(App.browse, { show: 'pc', genre: '' }); tab('pass'); },
   'xbox-site': () => attempt(() => call('cloud-open', {})),
   job: (name) => attempt(() => call(name)),
+  'sign-in-again': () => { go('setup'); return acts['sign-in'](); },
+  'sign-in': () => attempt(async () => {
+    const again = App.S.engine.signedIn; // a new account is noticed by itself, see onState
+    await call('sign-in');
+    if (again) { say('Signed in again. You can install games now.', 'good'); loadOwned(true); }
+  }),
   'cloud-out': () => sure('Sign out of cloud play?', '', 'Sign out', async () => { await call('cloud-sign-out'); say('Signed out of cloud play.', 'good'); }),
-  'sign-out': () => sure('Sign out of downloads?', 'Installed games stay on this device.', 'Sign out', async () => { await call('sign-out'); App.owned = null; account = null; index(); paint(); }),
+  'sign-out': () => sure('Sign out of downloads?', 'Installed games stay on this device.', 'Sign out', async () => { await call('sign-out'); App.owned = null; account = null; index(); paint(); Nav.focus($('page').querySelector('[data-key=set-setup]'), true); say('Signed out of downloads.', 'good'); }),
   lib: (id) => attempt(() => call('library-default', { id })),
   drive: (dir) => attempt(async () => { await call('library-add', { dir }); say('Drive added.', 'good'); }),
   update: () => {
@@ -563,7 +575,7 @@ async function loadOwned(fresh) {
     if (!App.owned) { App.owned = await call('owned'); index(); }
     paint();
     if (fresh) { App.owned = await call('owned', { fresh: true }) || App.owned; index(); }
-  } catch (e) { App.ownedError = e.message; if (here().page === 'mine' && App.section === 'owned') say(e.message, 'bad'); }
+  } catch (e) { App.ownedError = e.message; if (e.code !== UNCONFIRMED && here().page === 'mine' && App.section === 'owned') say(e.message, 'bad'); }
   App.ownedBusy = false;
   paint();
   if (ownedAgain) { ownedAgain = false; loadOwned(true); }
@@ -620,6 +632,7 @@ window.passdeck.onState((state) => {
   const { signedIn, backend } = state.engine;
   if (before && before.engine.originals !== state.engine.originals) index(); // decides which games can be installed
   if (signedIn && backend === 'ready' && account !== state.engine.account) { account = state.engine.account; loadOwned(true); }
+  if (before && !before.engine.again && state.engine.again && here().page !== 'setup') say('Microsoft wants you to sign in again before you can install games. Go to Settings > Download setup.', 'bad');
   if (before && before.update.status !== 'ready' && state.update.status === 'ready') say(`PassDeck ${state.update.version} is ready. It starts the next time you open PassDeck, or now with the Update button at the top.`, 'good');
   paint();
   continueStart();

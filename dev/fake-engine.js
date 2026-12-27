@@ -10,7 +10,7 @@ const signedIn = process.env.FAKE_SIGNED_IN !== '0';
 const speed = Number(process.env.FAKE_SPEED || 1);
 const state = {
   nativeBackendVersion: '0.2.24', backendBootstrap: null, connectivity: { state: 'online' },
-  auth: { stored: signedIn, username: signedIn ? 'player@example.com' : null, running: false, note: null },
+  auth: { stored: signedIn, username: signedIn ? 'player@example.com' : null, ...(process.env.FAKE_PLAYER && { player: process.env.FAKE_PLAYER }), running: false, note: null },
   credentialStore: { browser: { ready: true, selected: 'flatpak:user:org.chromium.Chromium:x86_64:stable' } },
   settings: { firstRunCompleted: false, market: 'neutral', downloadLimitMiB: 0 },
   games: [], downloads: [], gameOperation: null, cloudSaveWarningAcknowledged: false, runtimeImport: null,
@@ -20,6 +20,9 @@ const state = {
 };
 if (process.env.FAKE_GAMES) state.gameLibraries.locations[0].path = process.env.FAKE_GAMES;
 let busy = Number(process.env.FAKE_BUSY || 0);
+// Microsoft wants the player to sign in again: the account is there, but nothing about its licences can be learned.
+let refused = !!process.env.FAKE_REFUSED;
+const licences = () => { if (refused) throw new Refused('LIBRARY_UNAVAILABLE', 'Microsoft account licenses could not be verified.'); };
 // Games the engine can download but not start: the row is what src/core_install_state.rs writes for an MSIXVC2 package.
 // With FAKE_STARTS it acts as an engine that can start them too.
 const staged = new Set((process.env.FAKE_STAGED || '').split(',').filter(Boolean));
@@ -54,12 +57,13 @@ const download = (id) => state.downloads.find((d) => d.id === id) || (() => { th
 const methods = {
   'get-snapshot': () => state,
   'finish-local-setup': () => { state.settings.firstRunCompleted = true; },
-  'account-refresh': () => ({}),
+  'account-refresh': () => state.auth,
   // Two pages of real store products: a PC game, a console game that streams, one that is also in Game Pass, a bundle.
   'account-library': ([kind, cursor, refresh, sort]) => {
     if (!state.auth.stored) throw new Refused('NOT_SIGNED_IN', 'Sign in first.');
     if (kind !== 'owned' || typeof refresh !== 'boolean' || sort !== null) throw new Refused('BAD_ARGUMENTS', 'Invalid account Library request.');
     if (busy-- > 0) throw new Refused('LIBRARY_PROFILE_BUSY', 'Another Microsoft Store account operation is running.');
+    licences();
     const row = (productId, title, installability, extra) => ({ productId, title, installability, access: 'owned', ...extra });
     return cursor ? { kind, products: [row('9NXFX68ZNKK0', 'Grand Theft Auto V Enhanced (PC)', 'supported'), row('9N2S04LGXXH4', 'Resident Evil Village', 'unknown', { ownedBundleRefs: ['9NXFX68ZNKK0'] })], cursor: null }
       : { kind, products: [row('9P3J32CTXLRZ', 'ELDEN RING', 'unsupported'), row('9NG07QJNK38J', 'Among Us', 'supported'), row('9ZZZZZZZZZZZ', 'Delisted Game', 'supported')], cursor: '1:owned:60' };
@@ -73,14 +77,13 @@ const methods = {
   },
   'set-signin-browser': () => ({}),
   'update-settings': ([patch]) => { Object.assign(state.settings, patch); return state.settings; },
-  login: () => {
-    const done = () => { state.auth = { stored: true, username: 'player@example.com', running: false, note: null }; };
-    if (!process.env.FAKE_LOGIN_MS) return done();
-    state.auth = { stored: false, username: null, running: true, note: null };
-    setTimeout(() => { done(); snapshot(); }, Number(process.env.FAKE_LOGIN_MS));
+  // src/core_logout.rs, Mode::request: the accounts to sign out have to be named, and be the ones signed in.
+  logout: (args) => {
+    if (args.length !== 2 || !(args[0] || args[1])) throw new Refused('BAD_ARGUMENTS', 'Confirm sign-out for the displayed active accounts.');
+    if (args[0] !== (state.auth.username || null) || args[1] !== (state.auth.player || null)) throw new Refused('ACCOUNT_CHANGED', 'The active account changed. Refresh its status before signing out.');
+    state.auth = { stored: false, username: null, running: false, note: null };
   },
-  logout: () => { state.auth = { stored: false, username: null, running: false, note: null }; },
-  'install-plan': ([id]) => ({ rootProductId: id, market: state.settings.market, availableBytes: 9 * GB, gameLibraries: state.gameLibraries, unavailableReason: null,
+  'install-plan': ([id]) => licences() || ({ rootProductId: id, market: state.settings.market, availableBytes: 9 * GB, gameLibraries: state.gameLibraries, unavailableReason: null,
     choices: [{ productId: id, contentId: '11111111-2222-3333-4444-555555555555', title: 'Fake game', downloadBytes: 40 * GB, installBytes: 48 * GB }] }),
   'start-install': ([o]) => {
     if (!state.auth.stored) throw new Refused('INSTALL_ACCOUNT_REQUIRED', 'Sign in first.');
@@ -135,6 +138,22 @@ function end(status) {
   snapshot();
 }
 
+// src/core_login.rs, Intent: an account that is saved can only be signed in again, and that has to be said.
+// The answer comes when the sign-in has ended, and until then the account stays as it was.
+function login(id, args) {
+  const fail = (code, message) => { send({ kind: 'response', id, ok: false, error: { code, message } }); return snapshot(); };
+  if (args.length > 1 || (args.length && Object.keys(args[0]).join() !== 'reauthenticate')) return fail('BAD_ARGUMENTS', 'Invalid sign-in intent.');
+  if (state.auth.stored !== !!(args[0] && args[0].reauthenticate)) return fail('ACCOUNT_CHANGED', 'The account changed before sign-in. No credentials were replaced.');
+  state.auth = { ...state.auth, running: true };
+  snapshot();
+  return setTimeout(() => {
+    state.auth = { ...state.auth, stored: true, username: 'player@example.com', running: false, note: null };
+    refused = false;
+    send({ kind: 'response', id, ok: true, result: {} });
+    snapshot();
+  }, Number(process.env.FAKE_LOGIN_MS || 0));
+}
+
 function launch(id, [gameId, steam, consent]) {
   const fail = (code, message) => send({ kind: 'response', id, ok: false, error: { code, message, retryable: false } });
   if (state.games.some((g) => g.id === gameId && g.installState === 'staged' && !g.launchAvailable)) return fail('BAD_ARGUMENTS', 'This MSIXVC2 installation cannot be launched yet');
@@ -153,6 +172,7 @@ function launch(id, [gameId, steam, consent]) {
 
 const reader = new FrameReader(({ id, method, args }) => {
   if (method === 'launch-game') return launch(id, args);
+  if (method === 'login') return login(id, args);
   if (method === 'shutdown') {
     const active = state.downloads.find((d) => d.status === 'running');
     if (active && args[0] !== active.id) return send({ kind: 'response', id, ok: false, error: { code: 'ACTIVE_DOWNLOAD_CONFIRMATION', message: 'A download is active.', downloadId: active.id } });
@@ -168,5 +188,5 @@ const reader = new FrameReader(({ id, method, args }) => {
   return snapshot();
 });
 process.stdin.on('data', (chunk) => reader.push(chunk));
-send({ kind: 'ready', protocol: 'nexus-native-1', implementedMethods: [...Object.keys(methods), 'launch-game', 'shutdown'], events: ['snapshot', 'download-completed'] });
+send({ kind: 'ready', protocol: 'nexus-native-1', implementedMethods: [...Object.keys(methods), 'login', 'launch-game', 'shutdown'], events: ['snapshot', 'download-completed'] });
 timer = setInterval(tick, 250);

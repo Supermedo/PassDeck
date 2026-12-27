@@ -3,6 +3,7 @@
 // PassDeck's private folder so it is there at once next time, and deleted when you sign out.
 const fs = require('node:fs');
 const { art } = require('./catalog');
+const { unconfirmed } = require('./account');
 
 const BUSY = new Set(['PROFILE_BUSY', 'LIBRARY_PROFILE_BUSY', 'LIBRARY_CHANGED', 'LIBRARY_CURSOR_EXPIRED']);
 const picture = (url) => art({ uri: typeof url === 'string' ? url : '' });
@@ -21,8 +22,8 @@ async function read(request, wait = (ms) => new Promise((r) => setTimeout(r, ms)
       // A bundle whose games are listed themselves is only a wrapper around them.
       return all.filter((p) => !(p.ownedBundleRefs || []).some((id) => have.has(id)));
     } catch (error) {
-      if (!BUSY.has(error.code) || attempt === 5) throw error;
-      await wait(attempt * 1500); // the account is in use, or the list changed while paging
+      if (attempt >= (BUSY.has(error.code) ? 5 : unconfirmed(error) ? 2 : 1)) throw error;
+      await wait(attempt * 1500); // the account is in use, the list changed while paging, or Microsoft did not answer
     }
   }
 }

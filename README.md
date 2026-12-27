@@ -73,7 +73,7 @@ a day, downloads it while you are not playing, and starts it the next time you o
 - If a new version does not start on your device, PassDeck goes back to the one before it by itself and waits
   for the next.
 - Now and then an update also brings a new Electron or download engine, which takes longer.
-- **Bazzite:** versions 0.5.0 and 0.6.0 do not update themselves there. Run the installer once more to get 0.6.1;
+- **Bazzite:** versions 0.5.0 and 0.6.0 do not update themselves there. Run the installer once more to get a newer one;
   from then on it works as described.
 
 GitHub sees your network address when PassDeck asks, as with any website. PassDeck sends nothing about you or
@@ -100,6 +100,9 @@ store; not every game has a trailer.
 **Installed games** need four steps once, under **My games > Finish setting up downloads**: the
 download engine, a browser for signing in, your Microsoft account, and the game runtime (about
 375 MB). This sign-in is separate from the cloud one.
+
+If games suddenly cannot be installed any more, Microsoft may want you to sign in again. PassDeck then says so. You can
+also do it yourself: **Settings > Sign in again**, with the same account.
 
 In Gaming Mode, installed games send their picture **straight to the screen**, as Steam's own games do. If one stays
 black or looks wrong, turn off **Settings > Direct picture for installed games** and start it again.

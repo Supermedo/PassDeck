@@ -12,6 +12,7 @@ const { Engine, FrameReader, encodeFrame, steamContext, coreEnv, profilePath } =
 const { Catalog, merge, single, markAntiCheat, antiCheatIndex, titleKey, project, rows, mediaOf } = require('../app/lib/catalog');
 const { Store, idsOf, LOCALES } = require('../app/lib/store');
 const { Owned, read: readOwned, combine } = require('../app/lib/owned');
+const { signIn, signOut, unconfirmed } = require('../app/lib/account');
 const { SteamLibrary, playArgument, clean } = require('../app/lib/steam');
 const { PadWatch, PadReader, buttonNumbers } = require('../app/lib/pads');
 const { readQualities, readPieces, choose } = require('../app/ui/trailer');
@@ -72,6 +73,11 @@ for (const [name, game, s, primary, secondary] of cases) {
     assert.deepEqual([r.primary, r.secondary], [primary, secondary]);
   });
 }
+
+test('main button: downloads turned off is not the same as cloud only', () => {
+  assert.match(decide(both, state({ downloadsEnabled: false })).note, /turn on PC game downloads/);
+  assert.equal(decide({ ...both, pc: null }, state({})).note, 'Cloud only');
+});
 
 test('download progress: read from a row exactly as the real engine writes it', () => {
   // From nexus-launcher 0.6.4, src/core_install_job.rs, download_telemetry_only_shows_measured_rate_and_fresh_optional_counters.
@@ -300,6 +306,9 @@ test('owned games: reads every page, waits when the account is busy, drops bundl
   assert.deepEqual(calls.at(-1), ['account-library', 'owned', 'c1', false, null]);
   assert.deepEqual(waits, [1500, 3000]);
   await assert.rejects(readOwned(async () => { throw Object.assign(new Error('signed out'), { code: 'NOT_SIGNED_IN' }); }), /signed out/);
+  let asked = 0;
+  await assert.rejects(readOwned(async () => { asked++; throw Object.assign(new Error('not verified'), { code: 'LIBRARY_UNAVAILABLE' }); }, async () => {}), /not verified/);
+  assert.equal(asked, 2, 'Microsoft may only have been slow');
 });
 
 test('owned games: the engine decides what can be installed; delisted games stay', () => {
@@ -523,6 +532,45 @@ test('engine: install, play, read the save warning, play again, shut down', asyn
   await e.request('launch-game', game.id);
   await e.stop();
   assert.equal(e.status, 'stopped');
+});
+
+test('engine: signing in again keeps the account, signing out names it', async () => {
+  const e = fake({ FAKE_REFUSED: '1', FAKE_PLAYER: 'Gamer' });
+  await e.start();
+  const plan = () => e.request('install-plan', ID(7));
+  await assert.rejects(plan(), (error) => unconfirmed(error) && e.snapshot.auth.stored === true, 'signed in, but nothing can be installed');
+  await assert.rejects(e.request('login'), /account changed/);
+  await signIn(e);
+  assert.equal((await plan()).rootProductId, ID(7));
+  await assert.rejects(e.request('logout'), /Confirm sign-out/);
+  await signOut(e);
+  await signOut(e); // again: nothing to do
+  const stored = async () => (await e.request('account-refresh')).stored;
+  assert.equal(await stored(), false);
+  await signIn(e);
+  assert.equal(await stored(), true);
+  await e.stop();
+  const other = fake({ FAKE_PLAYER: 'Gamer' });
+  await other.start();
+  await signOut(other); // both the owner of the games and the Xbox player
+  assert.deepEqual(await other.request('account-refresh'), { stored: false, username: null, running: false, note: null });
+  await other.stop();
+});
+
+test('store and setup pages: they say when Microsoft wants another sign-in', () => {
+  const page = (engine, name, more = {}) => {
+    const context = require('node:vm').createContext({ Route: require('../app/lib/route'), Intl, icon: () => '', withKeys: (t) => t });
+    require('node:vm').runInContext(`${read('app/ui/pages.js')}\n;globalThis.ui = { App, pages, index };`, context);
+    const { App, pages, index } = context.ui;
+    App.S = { engine: { status: 'ready', backend: 'ready', browserReady: true, runtime: '10-1', signedIn: true, account: 'p', ...engine }, downloadsEnabled: true, games: [], downloads: [], steam: { games: [] }, ...more };
+    index();
+    return pages[name]();
+  };
+  assert.match(page({}, 'setup'), /Browse downloadable games/);
+  assert.match(page({ again: true }, 'setup'), /data-act="sign-in"[\s\S]*Microsoft did not confirm[\s\S]*Sign in again/);
+  assert.match(page({ again: true, signingIn: true }, 'setup'), /data-arg="sign-in-cancel"/);
+  assert.doesNotMatch(page({}, 'mine'), /data-key="setup"/);
+  assert.match(page({ again: true }, 'mine'), /data-key="setup"[\s\S]*Sign in again/);
 });
 
 test('engine: a game it can only download is neither started nor deleted by it, so PassDeck deletes it', async (t) => {

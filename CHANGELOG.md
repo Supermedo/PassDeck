@@ -2,6 +2,13 @@
 
 PassDeck shows the part for its own version under Settings > What's new.
 
+## 0.6.2
+
+- When Microsoft wants you to sign in again for downloads, PassDeck now says so and offers it, instead of only refusing to install. Installed games and your settings stay as they are.
+- New: Settings > Sign in again.
+- Fixed: "Sign out of downloads" only answered "Confirm sign-out for the displayed active accounts" and did nothing.
+- With PC game downloads turned off, a game that can be installed no longer says "Cloud only".
+
 ## 0.6.1
 
 - Installed games now send their picture straight to the screen in Gaming Mode, as Steam's own games do. Without it, some games can stay black, such as DOOM: The Dark Ages with Frame Generation on.

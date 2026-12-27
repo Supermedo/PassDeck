@@ -345,7 +345,7 @@ const pages = {
     };
     const empty = (title, text, button = '') => `<div class="empty"><h2>${title}</h2><p>${text}</p>${button}</div>`;
     const find = '<button class="f btn go" data-key="find-pc" data-act="find-pc">Find games to install</button>';
-    const ready = e.status === 'ready' && e.signedIn && e.runtime;
+    const ready = e.status === 'ready' && e.signedIn && e.runtime && !e.again;
     const main = {
       installed: () => {
         const odd = S.games.filter((x) => !known(x)); // imported, or no longer listed anywhere
@@ -355,13 +355,14 @@ const pages = {
       owned: () => (owned.length ? grid(owned)
         : App.ownedBusy ? empty('Checking what you own', 'Microsoft confirms each game, so this can take a minute the first time.')
           : !S.downloadsEnabled || !e.signedIn ? empty('Sign in to see the games you own', 'This uses the sign-in for downloads, which is separate from cloud play.', '<button class="f btn go" data-key="own-setup" data-act="go" data-arg="setup">Sign in</button>')
+            : e.again ? empty('Your games could not be checked', 'Microsoft does not say which games you own until you sign in again.')
             : empty(App.owned ? 'No owned games found' : 'Your games could not be checked', App.owned ? 'Games you buy from Microsoft show up here.' : esc(App.ownedError || 'The download engine is still starting.'), '<button class="f btn" data-key="own-retry" data-act="reload-owned">Check again</button>')),
       downloads: () => (active.length ? active.map(downloadRow).join('') : empty('Nothing is downloading', 'Downloads continue while you use PassDeck, and pause when you close it.', S.downloadsEnabled ? find : '')),
       steam: () => (steam.length ? grid(steam) : empty('No games in Steam yet', 'Open a game here and choose Add to Steam. It gets its own place in your Steam library and starts from there.')),
     };
     return `<div class="mine"><nav class="side" aria-label="My games">${parts.map(([k, i, n, c]) => `<button class="f" data-key="p-${k}" ${k === section ? 'data-first' : ''} aria-pressed="${k === section}" data-act="section" data-arg="${k}">${icon(i)}${n}<b>${c}</b></button>`).join('')}</nav>
       <div class="main">${!S.downloadsEnabled ? `<button class="f item" data-key="on" data-act="toggle" data-arg="downloads"><span class="num">!</span><span class="grow">Downloads are turned off<small>Turn them on to install PC games and see what you own</small></span></button>`
-        : ready ? '' : `<button class="f item" data-key="setup" data-act="go" data-arg="setup"><span class="num">!</span><span class="grow">Finish setting up downloads<small>${esc(e.error || 'A few steps, all in Gaming Mode')}</small></span></button>`}
+        : ready ? '' : `<button class="f item" data-key="setup" data-act="go" data-arg="setup"><span class="num">!</span><span class="grow">${e.again ? 'Sign in again' : 'Finish setting up downloads'}<small>${esc(e.error || (e.again ? 'Microsoft wants it before you can install games' : 'A few steps, all in Gaming Mode'))}</small></span></button>`}
       ${(main[section] || main.installed)()}</div></div>`;
   },
 
@@ -373,15 +374,16 @@ const pages = {
       ['Download engine', up, e.error || (e.status === 'ready' ? 'Getting its sign-in component' : 'Starting'), broken && ['engine-restart', 'Try again'], 'Ready'],
       ['Browser for signing in', e.browserReady, e.browserBusy || 'Microsoft sign-in opens in a browser. None is ready yet, so this installs Chromium for your user only.',
         !e.browserBusy && ['browser-install', 'Install Chromium'], (e.browser && e.browser.name) || 'Ready'],
-      ['Microsoft account', e.signedIn, e.signingIn ? e.note || 'Finish signing in, in the browser window. To type there, hold {view} + {menu} together.' : 'Use the account that has Game Pass. This sign-in is separate from cloud play.',
-        e.signingIn ? ['sign-in-cancel', 'Cancel'] : ['sign-in', 'Sign in'], e.account || 'Signed in'],
+      ['Microsoft account', e.signedIn && !e.signingIn && !e.again, e.signingIn ? e.note || 'Finish signing in, in the browser window. To type there, hold {view} + {menu} together.'
+        : e.again ? `Microsoft did not confirm the licences of ${e.account}. Sign in once more with this account. If that does not help, look at its Game Pass on Xbox's site` : 'Use the account that has Game Pass. This sign-in is separate from cloud play.',
+        e.signingIn ? ['sign-in-cancel', 'Cancel'] : ['sign-in', e.again ? 'Sign in again' : 'Sign in'], e.account || 'Signed in'],
       ['Game runtime', !!e.runtime, e.runtimeBusy || 'Lets Windows games run on SteamOS. About 375 MB, downloaded once.', !e.runtimeBusy && ['runtime-install', 'Install runtime'], 'Installed'],
     ];
     const now = steps.findIndex(([, ok]) => !ok);
     return `<div class="sheet"><h1>Set up downloads</h1><p>Cloud games work without any of this. Not every PC game runs on SteamOS, and games with strict anti-cheat usually do not.</p>
       ${steps.map(([name, ok, text, act, done], i) => {
         const go = i === now && act;
-        return `<button class="f item ${ok ? 'done' : ''}" ${i === now ? 'data-first' : ''} data-key="step-${i}" ${go ? `data-act="job" data-arg="${act[0]}"` : ''}>
+        return `<button class="f item ${ok ? 'done' : ''}" ${i === now ? 'data-first' : ''} data-key="step-${i}" ${!go ? '' : act[0] === 'sign-in' ? 'data-act="sign-in"' : `data-act="job" data-arg="${act[0]}"`}>
           <span class="num">${ok ? icon('check') : i + 1}</span><span class="grow">${name}<small>${withKeys(ok ? done : text)}</small></span>${go ? `<span class="btn go">${act[1]}</span>` : ''}</button>`;
       }).join('')}
       ${now < 0 ? '<div class="acts"><button class="f btn go" data-first data-key="ready" data-act="find-pc">Browse downloadable games</button></div>' : ''}</div>`;
@@ -395,10 +397,11 @@ const pages = {
     const place = (l) => item(`lib-${l.id}`, l.id === 'default' ? 'Internal storage' : l.name, l.path,
       l.isDefault ? 'Default' : l.available === false && l.id !== 'default' ? 'Not connected' : 'Make default', 'lib', l.id, l.isDefault);
     const downloads = S.downloadsEnabled ? [
-      item('setup', 'Download setup', e.error || (e.signedIn ? `Signed in as ${e.account}` : 'Not signed in'), e.signedIn && e.runtime ? 'Ready' : 'Set up', 'go', 'setup', !!(e.signedIn && e.runtime)),
+      item('setup', 'Download setup', e.error || (e.again ? 'Microsoft wants you to sign in again' : e.signedIn ? `Signed in as ${e.account}` : 'Not signed in'), e.again ? 'Sign in again' : e.signedIn && e.runtime ? 'Ready' : 'Set up', 'go', 'setup', !!(e.signedIn && e.runtime && !e.again)),
       ...S.libraries.map(place),
       ...S.drives.filter((d) => !added.has(d.games)).map((d) => item(`drv-${d.dir}`, `Use ${d.name} for games`, `${size(d.free)} free`, 'Add', 'drive', d.dir)),
-      e.signedIn ? item('out', 'Sign out of downloads', 'Installed games stay, but may not start until you sign in again', '', 'sign-out') : ''] : [];
+      e.signedIn ? item('again', 'Sign in again', 'With the same account, when Microsoft stops confirming your licences', '', 'sign-in-again') : '',
+      e.signedIn ? item('out', 'Sign out of downloads', 'To use another account. Installed games stay, but may not start until you sign in again', '', 'sign-out') : ''] : [];
     const o = S.originals, extra = !S.downloadsEnabled || !o.available ? ''
       : item('originals', 'Original Xbox games', o.on ? 'Their PC versions can be installed and played here' : 'Installs their PC versions, such as Morrowind. New, so not every game works',
         o.busy ? `${o.percent || 0}%` : o.on ? 'On' : 'Turn on', 'originals', '', o.on);

@@ -6,6 +6,7 @@ const { Engine, profilePath, coreEnv, steamContext } = require('./lib/engine');
 const { Catalog, PRODUCT } = require('./lib/catalog');
 const { Store, LOCALES } = require('./lib/store');
 const { Owned } = require('./lib/owned');
+const account = require('./lib/account');
 const { SteamLibrary, playArgument } = require('./lib/steam');
 const { Settings } = require('./lib/settings');
 const { Cloud } = require('./lib/cloud');
@@ -63,6 +64,18 @@ let over = false;              // PassDeck was called up over a running installe
 // ---------------------------------------------------------------- state sent to the interface
 
 const ACTIVE = ['preparing', 'running', 'stopping', 'finalizing'];
+let signInAgain = false;
+/** Runs a request that needs the licences of the account, and remembers whether Microsoft confirmed them. */
+async function withLicences(run) {
+  try {
+    const result = await run();
+    signInAgain = false;
+    return result;
+  } catch (error) {
+    if (account.unconfirmed(error)) signInAgain = true;
+    throw error;
+  } finally { push(); }
+}
 const maskAccount = (name) => String(name || '').replace(/^(.)[^@]*(@.*)?$/, (_m, a, d) => `${a}•••${d || ''}`);
 
 function view() {
@@ -85,6 +98,7 @@ function view() {
       backend: snap.nativeBackendVersion ? 'ready' : snap.backendBootstrap || null,
       signedIn: auth.stored === true, signingIn: auth.running === true, note: auth.running ? auth.note : null,
       account: auth.stored ? maskAccount(auth.username) : null,
+      again: signInAgain && auth.stored === true, // Microsoft did not confirm the licences of this account
       browser: browsers.find((b) => b.key === chosen.selected) || null, browserReady: chosen.ready === true, browsers,
       runtime: nexus.installed || null, runtimeBusy: importing || busy.runtime || null, browserBusy: busy.browser || null,
     },
@@ -318,7 +332,7 @@ const calls = {
     if (!fresh) return owned.saved(place().market);
     const e = need();
     if (!(e.snapshot && e.snapshot.auth && e.snapshot.auth.stored)) return null;
-    return owned.refresh((...args) => e.request(...args), place());
+    return withLicences(() => owned.refresh((...args) => e.request(...args), place()));
   },
   // Buying is up to the player, on Microsoft's own page.
   'store-open': ({ id, title } = {}) => cloud.open({ kind: 'store', id: id ? str(id, PRODUCT) : null, title: String(title || '').slice(0, 200), locale: LOCALES[place().market] || 'en-us' }),
@@ -357,9 +371,9 @@ const calls = {
     try { await system.installBrowser((line) => { busy.browser = line; push(); }); await refreshBrowsers(need()); }
     finally { delete busy.browser; push(); }
   },
-  'sign-in': async () => { await need().request('login'); await refreshRuntimes(); },
+  'sign-in': async () => { await withLicences(() => account.signIn(need())); await refreshRuntimes(); },
   'sign-in-cancel': () => need().request('cancel-login'),
-  'sign-out': async () => { await need().request('logout'); owned.clear(); },
+  'sign-out': async () => { await account.signOut(need()); signInAgain = false; owned.clear(); push(); },
   'runtime-install': async () => {
     if (busy.runtime) return;
     busy.runtime = 'Checking the latest runtime'; push();
@@ -373,7 +387,7 @@ const calls = {
   },
 
   plan: async ({ id }) => {
-    const plan = await need().request('install-plan', str(id, PRODUCT));
+    const plan = await withLicences(() => need().request('install-plan', str(id, PRODUCT)));
     const choice = (plan.choices || [])[0];
     const bytes = choice ? choice.installBytes || choice.downloadBytes || 0 : 0;
     const best = pickLibrary(plan, bytes);
